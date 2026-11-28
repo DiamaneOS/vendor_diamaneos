@@ -123,12 +123,16 @@ rust_binary {
     ],
 }
 
-// The fsvmd service's request handling on the host: descriptors, exit codes, stop, kill, vold going away and refused
-// requests (fsvmd/src/launcher.rs).
+// The fsvmd service's request handling on the host: descriptors, exit codes, stop, kill, vold going away, refused
+// requests and its seccomp filter (fsvmd/src/launcher.rs, fsvmd/src/seccomp.rs).
 rust_test_host {
     name: "fsvmd_launcher_test",
     crate_name: "fsvmd_launcher_test",
-    srcs: ["fsvmd/src/launcher.rs"],
+    crate_root: "fsvmd/src/launcher.rs",
+    srcs: [
+        "fsvmd/src/launcher.rs",
+        "fsvmd/src/seccomp.rs",
+    ],
     edition: "2021",
     rustlibs: [
         "libanyhow",

@@ -30,6 +30,11 @@
 //! later. The service signals only its own child, through a pidfd, so a pid that was reused can never be hit. A slot
 //! runs one fsvmd at a time, and refuses a second request with `E EBUSY` (vold then asks the next slot). The OBB
 //! slots run `fsvmd_obb` and take only OBB requests, the probe slot only probes, the volume slots only volumes.
+//!
+//! The service runs under a seccomp filter of its own (seccomp.rs, `build_launcher`) from right after its one fork:
+//! fsvmd is forked before it, so neither fsvmd nor the VM manager and crosvm it starts inherit the filter or
+//! no_new_privs, which would take the VM manager's file capability. Before the fork the service has only accepted
+//! vold's connection and read its one request.
 
 use anyhow::{bail, ensure, Context, Result};
 use log::{info, warn};
@@ -38,6 +43,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+#[path = "seccomp.rs"]
+mod seccomp;
 
 /// The fsvmd binary the service runs for each request, and the one for OBB images (its own domain, no card access,
 /// outside the VM memory pool).
@@ -100,7 +108,7 @@ pub fn run(slot: &str) -> Result<()> {
     let fd: RawFd = std::env::var(&env).context("no socket from init")?.parse().context("socket from init")?;
     let exe = if kind == SlotKind::Obb { FSVMD_OBB } else { FSVMD };
     // SAFETY: init created this socket for the service, and nothing else in this process uses it.
-    run_on(unsafe { OwnedFd::from_raw_fd(fd) }, exe, kind, 0, Limit::new(MAX_CHILDREN).sweeping())
+    run_on(unsafe { OwnedFd::from_raw_fd(fd) }, exe, kind, 0, Limit::new(MAX_CHILDREN).sweeping().filtered(Filter::Build))
 }
 
 /// Accepts one request of `kind` on `listener` from `allowed_uid`, runs `exe` for it within `limit`, and returns once
@@ -162,17 +170,51 @@ fn peer_uid(conn: &OwnedFd) -> Result<u32> {
     Ok(cred.uid)
 }
 
+/// The service's own seccomp filter, put on right after its fork (seccomp.rs, `build_launcher`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    /// The host tests that run the service in the test runner, which a filter would stay on.
+    Off,
+    /// The service: kill on user builds, log on debuggable builds (seccomp.rs, `install_for_launcher`).
+    Build,
+    /// The host test of the filter, in a process of its own: kill, whatever the build.
+    #[allow(dead_code)]
+    Kill,
+}
+
+impl Filter {
+    /// Puts the filter on for the fsvmd `child`: how it treats a call outside its list, None for Off.
+    fn install(self, child: libc::pid_t) -> Result<Option<&'static str>> {
+        let child = u32::try_from(child)?;
+        match self {
+            Filter::Off => Ok(None),
+            Filter::Build => seccomp::install_for_launcher(child).map(Some),
+            Filter::Kill => {
+                seccomp::install(&seccomp::filter_for_launcher(child, true)?, seccomp::SECCOMP_FILTER_FLAG_TSYNC)?;
+                Ok(Some("killing"))
+            }
+        }
+    }
+}
+
 /// The running children of one service and how many it may run.
 #[derive(Clone)]
 pub struct Limit {
     running: Arc<AtomicUsize>,
     max: usize,
     sweep: bool,
+    filter: Filter,
 }
 
 impl Limit {
     pub fn new(max: usize) -> Self {
-        Limit { running: Arc::new(AtomicUsize::new(0)), max, sweep: false }
+        Limit { running: Arc::new(AtomicUsize::new(0)), max, sweep: false, filter: Filter::Off }
+    }
+
+    /// The seccomp filter the service puts on after its fork.
+    pub fn filtered(mut self, filter: Filter) -> Self {
+        self.filter = filter;
+        self
     }
 
     /// After each child ended, kill every other process of this user (sweep). Only for the service, which runs as its
@@ -224,6 +266,18 @@ pub fn handle(conn: OwnedFd, exe: &str, kind: SlotKind, limit: &Limit) -> Result
             bail!("fork: {e}");
         }
     };
+    // From here on the service runs under its filter, fsvmd without it. No filter, no fsvmd.
+    match limit.filter.install(pid) {
+        Ok(Some(how)) => info!("seccomp filter on ({how} anything else)"),
+        Ok(None) => {}
+        Err(e) => {
+            // SAFETY: `pid` is this process's own child and not reaped yet.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            reap(pid);
+            send(&conn, &format!("E {}", libc::EPERM));
+            bail!("seccomp filter: {e:#}");
+        }
+    }
     // The child has its copies. Ours go, so that the child alone holds the disk, FUSE and the pipe.
     drop(fds);
     info!("fsvmd {pid} started: {}", argv.get(1).map(|a| a.to_string_lossy()).unwrap_or_default());
@@ -707,6 +761,39 @@ mod tests {
         // The service ends with its fsvmd.
         assert!(service.join().unwrap().is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The service supervises under its filter, killing on any call outside its list, and fsvmd runs without the filter
+    /// and without no_new_privs. In a process of its own, as a filter cannot be taken off again. It ends by exit, as
+    /// the service does, so the exit of a Rust program is under the filter too.
+    #[test]
+    fn the_service_runs_filtered_and_fsvmd_does_not() {
+        let (vold, svc) = pair();
+        // SAFETY: the child runs the service and leaves by exit, never returning into the test runner.
+        let service = unsafe { libc::fork() };
+        assert!(service >= 0);
+        if service == 0 {
+            drop(vold);
+            let ok = handle(svc, "/bin/sh", SlotKind::Any, &Limit::new(1).filtered(Filter::Kill)).is_ok();
+            std::process::exit(if ok { 0 } else { 1 });
+        }
+        drop(svc);
+        let (mut rd, wr) = pipe();
+        let script = "grep -E '^(NoNewPrivs|Seccomp):' /proc/self/status >&5; exec 5>&-; exec sleep 30";
+        request(&vold, 4, &["-c", script], &[wr.as_raw_fd()]);
+        drop(wr);
+        let started = answer(&vold);
+        assert!(started.starts_with("P "), "{started}");
+        let mut child = String::new();
+        rd.read_to_string(&mut child).unwrap();
+        assert_eq!(child, "NoNewPrivs:\t0\nSeccomp:\t0\n");
+        let own = std::fs::read_to_string(format!("/proc/{service}/status")).unwrap();
+        assert!(own.contains("NoNewPrivs:\t1\n") && own.contains("Seccomp:\t2\n"), "{own}");
+        unsafe { libc::send(vold.as_raw_fd(), b"T".as_ptr().cast(), 1, 0) };
+        assert_eq!(answer(&vold), format!("X {}", 128 + libc::SIGTERM));
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(service, &mut status, 0) }, service);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "the service ended by {status:#x}");
     }
 
     #[test]
