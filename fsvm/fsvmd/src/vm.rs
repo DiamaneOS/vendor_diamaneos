@@ -124,7 +124,7 @@ impl Vm {
             ..Default::default()
         });
         let instance = VmInstance::create(manager.as_ref(), &config, None, None, None, None)
-            .context("creating the VM")?;
+            .map_err(crate::no_room::create_error)?;
         instance.start(None).context("starting the VM")?;
         info!("filesystem VM started, CID {}, {} MiB", instance.cid(), memory_mib);
         Ok(Vm { instance })

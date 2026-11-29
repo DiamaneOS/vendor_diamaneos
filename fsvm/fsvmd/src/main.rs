@@ -56,6 +56,7 @@ mod drive;
 mod reconnect;
 mod drive_msg;
 mod fs;
+mod no_room;
 mod seccomp;
 mod vm;
 
@@ -63,6 +64,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use fsvm_proto::layout::{self, Class, Table};
 use fsvm_proto::{Client, Deadlines, StreamTransport, FS_EXFAT, FS_VFAT, PORT};
 use log::{error, info, warn};
+use no_room::NoRoom;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -308,8 +310,8 @@ fn left(deadline: Instant) -> Result<Duration> {
 /// `deadline` less `keep`, the time the caller needs after the start. Each try waits for the VM as long as that
 /// allows: a VM on ordinary memory may spend most of it in its memory lend (vm::Vm::connect). A VM refused at its
 /// start (no pool room, and its ordinary memory too scattered or past the budget of pieces of all running VMs) ends
-/// the tries with NoRoom. A VM that ended before it answered for another reason is tried again while there is time,
-/// up to `tries`.
+/// the tries with NoRoom, as does a VM the VM manager refused for the same reason when it made the VM. A VM that ended
+/// before it answered for another reason is tried again while there is time, up to `tries`.
 fn start_vm(
     disks: &[File],
     writable: bool,
@@ -333,6 +335,11 @@ fn start_vm(
             Ok(vm) => vm,
             Err(e) => {
                 warn!("filesystem VM start {} failed: {e:?}", attempt + 1);
+                // The VM manager refused the VM for room: the same again until a VM ends, so no other try.
+                if no_room::is_refused(&e) {
+                    error!("the VM of {memory_mib} MiB was refused by the VM manager: no room for it now");
+                    return Err(e);
+                }
                 last = e;
                 continue;
             }
@@ -376,18 +383,6 @@ fn select_disk(stream: UnixStream, index: u32, deadline: Instant) -> Result<VmCl
     client.select_disk(index).map_err(|e| anyhow!("disk {index}: {e:?}"))?;
     Ok(client)
 }
-
-/// A VM refused at its start for want of memory. fsvmd then ends with EXIT_NO_ROOM and vold waits for room.
-#[derive(Debug)]
-struct NoRoom;
-
-impl std::fmt::Display for NoRoom {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("no room for the filesystem VM")
-    }
-}
-
-impl std::error::Error for NoRoom {}
 
 /// fsvmd's exit status when its VM was refused at its start for want of memory (vold fs/Fsvm.h kExitNoRoom).
 const EXIT_NO_ROOM: i32 = 5;

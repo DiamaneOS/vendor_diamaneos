@@ -142,6 +142,20 @@ rust_test_host {
     test_suites: ["general-tests"],
 }
 
+// A VM refused for room by the VM manager is a refusal fsvmd reports to vold (fsvmd/src/no_room.rs).
+rust_test_host {
+    name: "fsvmd_no_room_test",
+    crate_name: "fsvmd_no_room_test",
+    srcs: ["fsvmd/src/no_room.rs"],
+    edition: "2021",
+    rustlibs: [
+        "libanyhow",
+        "libbinder_rs",
+        "liblibc",
+    ],
+    test_suites: ["general-tests"],
+}
+
 // vold's requests to a drive's fsvmd, checked without I/O (fsvmd/src/drive_msg.rs).
 rust_test_host {
     name: "fsvmd_drive_msg_test",
