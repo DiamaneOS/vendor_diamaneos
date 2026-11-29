@@ -442,7 +442,7 @@ pub fn encode_layout(disk_sectors: u64, table: u32, parts: &[RawPart]) -> Vec<u8
 /// Bounded to 96..=204 MiB whatever the card claims. A filesystem that needs more fails to mount in the VM, and the
 /// card is reported as not opened. 204 MiB is the largest VM that starts beside the decode service's VM: the boot pool
 /// of 512 MiB less that VM's 298 MiB (its RAM, firmware region and bounce buffers) and this VM's own 10 MiB of them.
-/// A larger VM on ordinary memory would pass the kernel's limit of pieces (vm_pieces_max).
+/// A larger VM on ordinary memory would pass the kernel's piece or stage-2 L3 limits (vm_pieces_max, vm_l3_max).
 pub const MIN_SERVE_MIB: u32 = 96;
 pub const MAX_SERVE_MIB: u32 = 204;
 pub const PROBE_MIB: u32 = 64;
@@ -454,6 +454,19 @@ pub fn serve_memory_mib(fs_kind: u32, meta_bytes: u64) -> u32 {
         _ => 64 + (meta_mib.saturating_mul(5) / 4).min(160),
     };
     want.clamp(MIN_SERVE_MIB, MAX_SERVE_MIB)
+}
+
+/// A repair's VM: the size vold admitted it by (`admitted`, 0 when vold names none), else the volume's serving VM, or
+/// the largest for a filesystem other than FAT without its metadata size. With vold's admission a check that does not
+/// finish there asks vold for the largest VM (fsvmd EXIT_REPAIR_LARGER), vold admits it and starts the repair again.
+pub fn repair_memory_mib(fs_kind: u32, meta_bytes: u64, admitted: u32) -> u32 {
+    if admitted != 0 {
+        admitted.clamp(MIN_SERVE_MIB, MAX_SERVE_MIB)
+    } else if meta_bytes == 0 && fs_kind != crate::FS_VFAT {
+        MAX_SERVE_MIB
+    } else {
+        serve_memory_mib(fs_kind, meta_bytes)
+    }
 }
 
 /// Most public partitions one drive's VM serves (vold Disk kMaxPublicPerDisk), each a disk of the VM.
@@ -492,6 +505,23 @@ pub fn drive_memory_mib(parts: &[(u32, u64)]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // vold fs/Fsvm.cpp RepairVmMib and tests/Fsvm_test.cpp AdmissionSizesAsFsvmd: the same sizes on both sides.
+    #[test]
+    fn repair_vm_is_the_admitted_one() {
+        assert_eq!(repair_memory_mib(crate::FS_VFAT, 0, 0), MIN_SERVE_MIB);
+        assert_eq!(repair_memory_mib(crate::FS_EXFAT, 0, 0), MAX_SERVE_MIB);
+        assert_eq!(repair_memory_mib(0, 0, 0), MAX_SERVE_MIB);
+        assert_eq!(repair_memory_mib(crate::FS_VFAT, 64 << 20, 0), 144);
+        assert_eq!(repair_memory_mib(crate::FS_VFAT, 1 << 20, 0), 96);
+        assert_eq!(repair_memory_mib(crate::FS_EXFAT, 65 << 20, 0), 145);
+        assert_eq!(repair_memory_mib(crate::FS_VFAT, u64::MAX, 0), MAX_SERVE_MIB);
+        assert_eq!(repair_memory_mib(crate::FS_VFAT, 0, 96), 96);
+        assert_eq!(repair_memory_mib(crate::FS_VFAT, 0, MAX_SERVE_MIB), MAX_SERVE_MIB);
+        assert_eq!(repair_memory_mib(crate::FS_EXFAT, 0, 96), 96);
+        assert_eq!(repair_memory_mib(crate::FS_VFAT, 0, 50), MIN_SERVE_MIB);
+        assert_eq!(repair_memory_mib(crate::FS_VFAT, 0, 999), MAX_SERVE_MIB);
+    }
 
     const DISK: u64 = 64 << 21; // 64 GiB in sectors
 
