@@ -5,6 +5,4 @@
 # in te_macros). It only keeps no_new_privs from blocking those changes.
 allow virtualizationmanager_domain crosvm_domain:process2 nnp_transition;
 # The early VM manager (early_virtmgr) runs the same filter, so the same for its domains.
-is_flag_enabled(RELEASE_AVF_ENABLE_EARLY_VM, `
-  allow early_virtmgr_domain crosvm_domain:process2 nnp_transition;
-')
+allow early_virtmgr_domain crosvm_domain:process2 nnp_transition;
