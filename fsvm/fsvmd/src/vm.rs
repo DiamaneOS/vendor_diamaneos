@@ -119,7 +119,7 @@ impl Vm {
             disks,
             protectedVm: true,
             memoryMib: memory_mib as i32,
-            cpuOptions: CpuOptions { cpuTopology: CpuTopology::CpuCount(1) },
+            cpuOptions: CpuOptions { cpuTopology: CpuTopology::CpuCount(1), ..Default::default() },
             platformVersion: "~1.0".into(),
             ..Default::default()
         });
