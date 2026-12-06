@@ -50,7 +50,8 @@ Rules:
   identity.
 - `DIAMANEOS_OFFICIAL_BUILD=true` marks a build made by the DiamaneOS builder
   and adds the Updater, which checks DiamaneOS's update server
-  (`releases.diamaneos.de`). Other builds leave it unset.
+  (`releases.diamaneos.de`). `DIAMANEOS_UPDATER=true` adds the Updater to a
+  test build of the DiamaneOS builder. Other builds leave both unset.
 
 Original code is Apache-2.0 (LICENSE). The fonts in `fonts/` keep their SIL
 Open Font License (`fonts/OFL.txt`), `gallery/notices/` holds the licence

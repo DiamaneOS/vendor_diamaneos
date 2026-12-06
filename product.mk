@@ -11,11 +11,16 @@ endif
 # ("diamaneos build --official"), as GrapheneOS's OFFICIAL_BUILD marks its own:
 # it adds the Updater (packages/apps/Updater, the DiamaneOS fork) and its
 # overlay (overlay/DiamaneOSUpdaterOverlay) with the certificate pins for
-# releases.diamaneos.de. Other builds leave it unset.
+# releases.diamaneos.de. DIAMANEOS_UPDATER=true ("diamaneos build --updater")
+# adds them to a test build of the DiamaneOS builder too. Other builds leave
+# both unset.
 ifneq ($(filter-out true,$(strip $(DIAMANEOS_OFFICIAL_BUILD))),)
 $(error DIAMANEOS_OFFICIAL_BUILD must be true or unset)
 endif
-ifeq ($(strip $(DIAMANEOS_OFFICIAL_BUILD)),true)
+ifneq ($(filter-out true,$(strip $(DIAMANEOS_UPDATER))),)
+$(error DIAMANEOS_UPDATER must be true or unset)
+endif
+ifneq ($(filter true,$(strip $(DIAMANEOS_OFFICIAL_BUILD) $(DIAMANEOS_UPDATER))),)
 PRODUCT_PACKAGES += \
     DiamaneOSUpdaterOverlay \
     Updater
