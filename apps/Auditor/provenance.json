@@ -1,27 +1,27 @@
 {
   "schema_version": 1,
   "package": "de.diamaneos.auditor",
-  "version_code": 9203,
-  "version_name": "92.3",
+  "version_code": 9301,
+  "version_name": "93.1",
   "source": {
     "repository": "https://github.com/DiamaneOS/Auditor.git",
-    "commit": "0312ff1b166356e57c17fd1e73f534ea6bb2fd83",
-    "tree": "f2b04f0750aeda80fad4f98e9cb7088a632cbc66",
+    "commit": "baa135a37b8513ca2fc832e1f3f8d24210c623f3",
+    "tree": "22ebc37fd219079cbf1c16142912149b21b00c99",
     "module": "app"
   },
   "unsigned_apk": {
-    "bytes": 3174442,
-    "sha256": "3e9802a92e04eecf52fd03f441266771bf2c4574c1f337ebd4420fab1a2e7885"
+    "bytes": 3235966,
+    "sha256": "f815151f257914f245174a748b77d34694a099607ef417eb6e0bea4c7a8215cd"
   },
   "certificate_sha256": "427bfd360586b829475f37abffd2548d93db3618e45c994de416469ef04bc2ec",
   "artifacts": {
     "prebuilt/app-release.apk": {
-      "bytes": 3181310,
-      "sha256": "da7dd14305230005f9120ada9bfa43a08214dc813196b2fd668a02409d39a1e3"
+      "bytes": 3243210,
+      "sha256": "73c4477ea5bb16f2a0f08b794de034cf34254ac00c77860498230967a9a21bfd"
     },
     "prebuilt/app-release.apk.idsig": {
       "bytes": 35274,
-      "sha256": "039f974c834ca12db51318daff93fbab409bb1c21be78824cc9db55306208448"
+      "sha256": "3735a3b709800f6ca089398b99990a8db19e8459714a5a69ee884814c1168ddd"
     }
   },
   "signature_schemes": [
@@ -32,5 +32,5 @@
     "build_tools_version": "36.1.0",
     "jar_sha256": "71e18adf733f5e112d1f062dbe6b0c2eb439a4d7c773d083c42a703c66f56df1"
   },
-  "signed_at_utc": "2026-11-06T02:59:58.101517+00:00"
+  "signed_at_utc": "2026-12-08T20:06:26.060403+00:00"
 }
