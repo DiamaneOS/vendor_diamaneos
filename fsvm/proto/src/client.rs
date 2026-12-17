@@ -99,10 +99,8 @@ pub struct Deadlines {
     /// answer from the kernel's count and keep the short `meta` deadline. vold waits for all of a mount while it holds
     /// its lock (system/vold fs/Fsvm.cpp), so this stays well under a minute.
     pub mount: Duration,
-    /// One whole directory listing, all its pages together.
-    pub listing: Duration,
     /// Everything one FUSE request may ask of the VM, all calls together: looking a path up again, the call and its
-    /// repeat. As long as the longest single call (a listing), so that every call fits.
+    /// repeat. At least as long as the longest single call, so that every call fits.
     pub operation: Duration,
 }
 
@@ -116,7 +114,6 @@ impl Default for Deadlines {
             mutate: Duration::from_secs(15),
             io: Duration::from_secs(15),
             mount: Duration::from_secs(30),
-            listing: Duration::from_secs(30),
             operation: Duration::from_secs(30),
         }
     }
@@ -130,7 +127,7 @@ mod tests {
     #[test]
     fn every_call_fits_in_an_operation() {
         let d = Deadlines::default();
-        for call in [d.meta, d.mutate, d.io, d.listing] {
+        for call in [d.meta, d.mutate, d.io] {
             assert!(call <= d.operation, "{call:?} does not fit in {:?}", d.operation);
         }
     }
@@ -171,11 +168,27 @@ pub struct Client<T: Transport> {
     pub op_deadline: Option<Instant>,
     /// Elapsed successful deferred FAT mount, cleared before each new mount attempt.
     pub deferred_fat_mount_elapsed: Duration,
+    /// Minutes east of UTC that a FAT volume's times are in, carried by every MOUNT: vold's offset, which stock vold
+    /// gives its FAT mounts (time_offset). FAT stores local times, exFAT an offset with each time.
+    pub fat_time_offset_min: i16,
 }
 
 impl<T: Transport> Client<T> {
     pub fn new(t: T, deadlines: Deadlines) -> Self {
-        Client { t, next_id: 1, broken: None, deadlines, op_deadline: None, deferred_fat_mount_elapsed: Duration::ZERO }
+        Client {
+            t,
+            next_id: 1,
+            broken: None,
+            deadlines,
+            op_deadline: None,
+            deferred_fat_mount_elapsed: Duration::ZERO,
+            fat_time_offset_min: 0,
+        }
+    }
+
+    /// MOUNT's argument: the partition index in the low 32 bits, the FAT time offset in the high 32 (signed).
+    fn mount_arg(&self, index: u32) -> u64 {
+        index as u64 | (self.fat_time_offset_min as i32 as u32 as u64) << 32
     }
 
     pub fn is_broken(&self) -> bool {
@@ -307,7 +320,7 @@ impl<T: Transport> Client<T> {
         // The check, then the mount and the first free-space count.
         let budget = self.deadlines.mount + check;
         let req = Request {
-            arg: index as u64,
+            arg: self.mount_arg(index),
             node: start,
             node2: length,
             flags: read_only as u16,
@@ -333,7 +346,7 @@ impl<T: Transport> Client<T> {
     /// mount, so the mount keeps to its own deadline.
     pub fn mount_check_later(&mut self, index: u32, start: u64, length: u64, expect_fs: u32) -> CallResult<Hello> {
         let budget = self.deadlines.mount;
-        let req = Request { arg: index as u64, node: start, node2: length, flags: 2, ..Default::default() };
+        let req = Request { arg: self.mount_arg(index), node: start, node2: length, flags: 2, ..Default::default() };
         let started = Instant::now();
         let p = self.call(req, Op::Mount, HELLO_SIZE as u32, budget)?;
         match decode_hello(&p) {
@@ -395,44 +408,19 @@ impl<T: Transport> Client<T> {
         self.attr_call(Request { node, ..Default::default() }, Op::Getattr)
     }
 
-    /// Reads a whole directory, page by page, deduplicated and capped in entries, bytes and time
-    /// (`deadlines.listing` for all pages together). What is not read in time is not shown.
-    pub fn list(&mut self, dir: u64) -> CallResult<Listing> {
-        let mut listing = Listing::default();
-        let mut seen = std::collections::HashSet::new();
-        let mut cookie = 0u64;
-        let mut deadline = Instant::now() + self.deadlines.listing;
-        if let Some(end) = self.op_deadline {
-            deadline = deadline.min(end);
+    /// One page of a directory from `cookie` (0: the start), within one call's deadline. The page's cookie for the
+    /// next one must move forward (0: the directory ended), or a VM could loop Android forever.
+    pub fn read_dir_page(&mut self, dir: u64, cookie: u64) -> CallResult<DirPage> {
+        let budget = self.deadlines.meta;
+        let p = self.call(Request { node: dir, arg: cookie, ..Default::default() }, Op::Readdir, MAX_DIR_PAYLOAD as u32, budget)?;
+        let page = match decode_dir_page(&p) {
+            Ok(page) => page,
+            Err(e) => return self.fail(format!("readdir: {e:?}")),
+        };
+        if page.next_cookie != 0 && page.next_cookie <= cookie {
+            return self.fail(format!("readdir: cookie {} after {cookie}", page.next_cookie));
         }
-        for _ in 0..MAX_DIR_PAGES {
-            // A page gets its full deadline or is not asked for: a slow page cut short would break the session.
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left < self.deadlines.meta {
-                listing.truncated = true;
-                return Ok(listing);
-            }
-            let budget = self.deadlines.meta;
-            let p = self.call(Request { node: dir, arg: cookie, ..Default::default() }, Op::Readdir, MAX_DIR_PAYLOAD as u32, budget)?;
-            let page = match decode_dir_page(&p) {
-                Ok(page) => page,
-                Err(e) => return self.fail(format!("readdir: {e:?}")),
-            };
-            let next = page.next_cookie;
-            if !listing.add_page(page, &mut seen) {
-                return Ok(listing);
-            }
-            if next == 0 {
-                return Ok(listing);
-            }
-            // Cookies must move forward, or a VM could loop Android forever.
-            if next <= cookie {
-                return self.fail(format!("readdir: cookie {next} after {cookie}"));
-            }
-            cookie = next;
-        }
-        listing.truncated = true;
-        Ok(listing)
+        Ok(page)
     }
 
     /// Reads at most `len` bytes (at most MAX_IO) at `offset`. The reply may be shorter, never longer.
@@ -474,9 +462,16 @@ impl<T: Transport> Client<T> {
 
     pub fn close_handle(&mut self, handle: u64) -> CallResult<()> {
         let budget = self.deadlines.meta;
-        let p = self.call(Request { node2: handle, ..Default::default() }, Op::Close, 0, budget)?;
-        debug_assert!(p.is_empty());
-        Ok(())
+        match self.call(Request { node2: handle, ..Default::default() }, Op::Close, 0, budget) {
+            // The VM closed the handle already: the repair in the switch removed or replaced its file, and it opened
+            // only what was still there (guest handle_resume_all).
+            Err(CallError::Errno(errno::EBADF)) => Ok(()),
+            Err(e) => Err(e),
+            Ok(p) => {
+                debug_assert!(p.is_empty());
+                Ok(())
+            }
+        }
     }
 
     /// READ through an open file's handle.

@@ -63,7 +63,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MNT "/mnt"
+#ifndef MNT
+#define MNT "/mnt" /* a host test names its own folder */
+#endif
 #define MAX_NODES 65536u
 #define HASH_SIZE 131072u /* power of two, at least twice MAX_NODES */
 
@@ -73,6 +75,7 @@ static char disk_dev[16];
 static uint32_t fs_kind; /* 0 until MOUNT succeeded */
 static int read_only;
 static int was_dirty; /* the mounted filesystem was marked dirty before this VM mounted it */
+static int32_t fat_time_offset; /* minutes east of UTC, from MOUNT (mount_opts) */
 static int check_pending; /* mounted read-only until the check after the mount passes (FSVM_CHECK) */
 /* Remounted writable after a check that passed: the driver keeps the dirty mark it found for this mount's life, so the
  * orderly unmount marks the volume clean by hand (do_unmount). */
@@ -415,18 +418,38 @@ static int do_readdir(int s, const struct fsvm_req *q, const char *rel)
 		return reply(s, q->id, -errno, NULL, 0);
 	struct fsvm_dir_page *page = (struct fsvm_dir_page *)outbuf;
 	uint32_t used = sizeof(*page), count = 0;
-	uint64_t index = 0, next = 0;
+	uint64_t next = 0;
 	struct dirent *e;
-	while ((e = readdir(d))) {
+	int err = 0;
+	/* A cookie is the directory position of the first entry not sent yet (telldir), 0 the start. FAT and exFAT keep
+	 * an entry's position while names are added or removed and from one mount to the next, so a listing goes on
+	 * where it stopped when names before it went (a delete while listing), and in a new VM. */
+	if (q->arg > LONG_MAX) {
+		closedir(d);
+		return reply(s, q->id, -EINVAL, NULL, 0);
+	}
+	if (q->arg)
+		seekdir(d, (long)q->arg);
+	for (;;) {
+		long at = telldir(d);
+		/* readdir answers NULL at the end and on an error, which only errno tells apart: a directory the card
+		 * cannot read further fails the page, it never looks shorter than it is. */
+		errno = 0;
+		if (!(e = readdir(d))) {
+			if (errno)
+				err = -EIO;
+			break;
+		}
 		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
-			continue;
-		if (index++ < q->arg)
 			continue;
 		size_t nl = strlen(e->d_name);
 		if (nl > FSVM_MAX_NAME)
 			continue;
 		if (count == FSVM_MAX_DIR_PAGE_ENTRIES || used + sizeof(struct fsvm_attr) + 2 + nl > FSVM_MAX_DIR_PAYLOAD) {
-			next = index - 1;
+			/* At least one entry went before this one, so its position is past the page's start, never 0. */
+			if (at <= 0)
+				err = -EIO;
+			next = (uint64_t)at;
 			break;
 		}
 		char child[PATH_MAX];
@@ -435,8 +458,27 @@ static int do_readdir(int s, const struct fsvm_req *q, const char *rel)
 		/* A listed name takes no slot: Android looks it up before it uses it. */
 		uint32_t slot = node_find(child);
 		struct fsvm_attr a;
-		if (fill_attr(child, slot ? node_id(slot) : FSVM_NODE_LISTED, &a))
+		memset(&a, 0, sizeof(a));
+		a.node = slot ? node_id(slot) : FSVM_NODE_LISTED;
+		/* The kind comes from the directory entry, which the FAT and exFAT drivers fill from its attributes: a
+		 * listing reads the directory and nothing else. An lstat per entry would make exFAT read each listed folder
+		 * whole to count its subfolders, seconds for a page of folders on a slow card. Size and time are LOOKUP's,
+		 * 0 here. FAT and exFAT hold nothing but files and folders. */
+		if (e->d_type == DT_DIR || e->d_type == DT_REG) {
+			a.kind = e->d_type == DT_DIR ? FSVM_KIND_DIR : FSVM_KIND_FILE;
+		} else if (e->d_type == DT_UNKNOWN) {
+			int fr = fill_attr(child, a.node, &a);
+			/* Gone since readdir read it, or a path too long to reach: not listed. Any other error is the
+			 * card's, and fails the page. */
+			if (fr == -ENOENT || fr == -ENAMETOOLONG)
+				continue;
+			if (fr) {
+				err = -EIO;
+				break;
+			}
+		} else {
 			continue;
+		}
 		uint16_t l16 = (uint16_t)nl;
 		memcpy(outbuf + used, &a, sizeof(a));
 		memcpy(outbuf + used + sizeof(a), &l16, 2);
@@ -445,7 +487,8 @@ static int do_readdir(int s, const struct fsvm_req *q, const char *rel)
 		count++;
 	}
 	closedir(d);
-	/* Cookies count entries, so they always move forward. */
+	if (err)
+		return reply(s, q->id, err, NULL, 0);
 	page->next_cookie = next;
 	page->count = count;
 	page->reserved = 0;
@@ -730,8 +773,11 @@ static int handle(int s, struct fsvm_req *q, const char *name, const char *name2
 			return reply(s, q->id, r, NULL, 0);
 		return reply(s, q->id, 0, &layout, fsvm_layout_size(&layout));
 	case FSVM_MOUNT: {
-		if (q->arg > UINT32_MAX)
+		/* The FAT time offset, minutes east of UTC: at most a day either way, as Linux's FAT driver takes it. */
+		int32_t offset = (int32_t)(uint32_t)(q->arg >> 32);
+		if (offset < -24 * 60 || offset > 24 * 60)
 			return reply(s, q->id, -EINVAL, NULL, 0);
+		fat_time_offset = offset;
 		r = do_mount((uint32_t)q->arg, q->node, q->node2, q->flags & 1, q->len, q->flags & 2);
 		if (r)
 			return reply(s, q->id, r, NULL, 0);
@@ -983,29 +1029,40 @@ static int read_layout(void)
 #define EXFAT_OPTS "iocharset=utf8,errors=remount-ro"
 #define MOUNT_FLAGS (MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_DIRSYNC)
 
+/* The options of a mount of `kind`. FAT stores local times: they are read and written at the time offset MOUNT
+ * carries (vold's, which stock vold gives its FAT mounts). exFAT keeps an offset with each time, and like stock
+ * gets none. */
+static const char *mount_opts(uint32_t kind)
+{
+	static char vfat[sizeof(VFAT_OPTS) + 24];
+	if (kind == FSVM_FS_EXFAT)
+		return EXFAT_OPTS;
+	snprintf(vfat, sizeof(vfat), "%s,time_offset=%d", VFAT_OPTS, (int)fat_time_offset);
+	return vfat;
+}
+
 static int try_mount(const char *dev, int want_ro)
 {
 	static const struct {
 		const char *type;
-		const char *opts;
 		uint32_t kind;
 	} fs[] = {
-		{ "vfat", VFAT_OPTS, FSVM_FS_VFAT },
-		{ "exfat", EXFAT_OPTS, FSVM_FS_EXFAT },
+		{ "vfat", FSVM_FS_VFAT },
+		{ "exfat", FSVM_FS_EXFAT },
 	};
 	/* MS_DIRSYNC as vold mounted cards (fs/Vfat.cpp, fs/Exfat.cpp): a directory change waits until it is on the disk.
 	 * Android's VM manager opens a card with O_DIRECT, so that means on the card, not in Android's page cache, and a
 	 * card pulled without eject keeps its directory structure. */
 	unsigned long base = MOUNT_FLAGS | (want_ro ? MS_RDONLY : 0);
 	for (unsigned i = 0; i < sizeof(fs) / sizeof(fs[0]); i++) {
-		if (!mount(dev, MNT, fs[i].type, base, fs[i].opts)) {
+		if (!mount(dev, MNT, fs[i].type, base, mount_opts(fs[i].kind))) {
 			fs_kind = fs[i].kind;
 			read_only = want_ro;
 			return 0;
 		}
 		/* A read-only disk: Android passed the volume without write access. */
 		if (!want_ro && (errno == EROFS || errno == EACCES) &&
-		    !mount(dev, MNT, fs[i].type, base | MS_RDONLY, fs[i].opts)) {
+		    !mount(dev, MNT, fs[i].type, base | MS_RDONLY, mount_opts(fs[i].kind))) {
 			fs_kind = fs[i].kind;
 			read_only = 1;
 			return 0;
@@ -1133,6 +1190,30 @@ static void clear_fat_state(const char *dev)
 	close(fd);
 }
 
+static int verify_after_repair(const char *dev, uint32_t kind, int64_t deadline_ms);
+static int mark_clean(const char *dev, uint32_t kind);
+
+/* Sets exFAT's VolumeDirty (VolumeFlags bit 1, which the boot region's checksum leaves out), so that the next mount
+ * checks the volume again. Only while the volume is not mounted. */
+static void exfat_set_dirty(const char *dev)
+{
+	uint8_t b[512];
+	int fd = open(dev, O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		logline("setting the exFAT dirty mark", dev, errno);
+		return;
+	}
+	if (pread(fd, b, sizeof(b), 0) != (ssize_t)sizeof(b) || memcmp(b + 3, "EXFAT   ", 8) || b[510] != 0x55 ||
+	    b[511] != 0xAA) {
+		logline("setting the exFAT dirty mark: no exFAT boot sector", dev, 0);
+	} else if (!(b[106] & 2)) {
+		uint8_t v = b[106] | 2;
+		if (pwrite(fd, &v, 1, 106) != 1 || fsync(fd))
+			logline("setting the exFAT dirty mark", dev, errno);
+	}
+	close(fd);
+}
+
 static int check_volume(const char *dev, uint32_t kind, uint32_t budget_ms)
 {
 	if (!budget_ms)
@@ -1166,8 +1247,19 @@ static int check_volume(const char *dev, uint32_t kind, uint32_t budget_ms)
 		return 0;
 	char *argv[] = { "/bin/fsck.exfat", "-y", (char *)dev, NULL };
 	int r = run_checker(argv, deadline);
-	if (r == 0 || r == 1)
-		return 0; /* clean, or errors corrected */
+	if (r == 0)
+		return 0;
+	/* Errors it corrected (exit 1) count as repaired only once a check without writes finds the volume sound, as
+	 * for FAT. */
+	if (r == 1 && verify_after_repair(dev, kind, deadline) && !mark_clean(dev, kind)) {
+		logline("exFAT check corrected errors, a check without writes finds nothing now", dev, 0);
+		return 0;
+	}
+	/* fsck.exfat -y clears the dirty mark at its end also with errors left (exit 4), and a repair the check without
+	 * writes did not confirm is none: the mark goes back on, so that the next mount checks again. */
+	exfat_set_dirty(dev);
+	if (r == 1 && now_ms() >= deadline)
+		r = -ETIMEDOUT;
 	if (r == -ETIMEDOUT || r == -ECHILD) {
 		logline("exFAT check did not finish, read-only", dev, -r);
 		return 1;
@@ -1217,7 +1309,22 @@ static pid_t check_pid;
 static int64_t check_start_ms, check_end_ms;
 static int check_state = FSVM_CHECK_NONE;
 
-#define CHECK_OUT "/fsck.out"
+/* The checker's output: a file per server, since every partition of a drive has a server of its own in this one
+ * initramfs, and a check must read only its own verdict. Named in the server before the checker forks. */
+static char check_out[32];
+
+static const char *check_output(void)
+{
+	if (!check_out[0])
+		snprintf(check_out, sizeof(check_out), "/fsck.%d.out", (int)getpid());
+	return check_out;
+}
+
+static void check_output_drop(void)
+{
+	if (check_out[0])
+		unlink(check_out);
+}
 
 /* Whether fsck_msdos -n -f found nothing but the dirty mark. It asks "MARK FILE SYSTEM CLEAN" only when the whole
  * check ended without an error (check.c: no FSERROR, no FSFATAL), and answers "no" with -n, then exits 8. Hints it
@@ -1225,7 +1332,7 @@ static int check_state = FSVM_CHECK_NONE;
 static int fat_only_dirty(void)
 {
 	char buf[16384];
-	int fd = open(CHECK_OUT, O_RDONLY | O_CLOEXEC);
+	int fd = open(check_output(), O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return 0;
 	ssize_t n = read(fd, buf, sizeof(buf) - 1);
@@ -1245,12 +1352,12 @@ static int fat_only_dirty(void)
 	return mark;
 }
 
-/* In the forked checker of the check without writes: its output goes to CHECK_OUT, at most 1 MiB of it (the
- * initramfs is RAM, and a damaged or crafted card can make fsck_msdos print without end). Writes past that fail, the
- * check goes on. */
-static void checker_output(void)
+/* In the forked checker of the check without writes: its output goes to `path` (check_output, named before the
+ * fork), at most 1 MiB of it (the initramfs is RAM, and a damaged or crafted card can make fsck_msdos print without
+ * end). Writes past that fail, the check goes on. */
+static void checker_output(const char *path)
 {
-	int out = open(CHECK_OUT, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	int out = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 	if (out >= 0) {
 		dup2(out, 1);
 		dup2(out, 2);
@@ -1271,13 +1378,14 @@ static void check_start(void)
 		check_state = FSVM_CHECK_FAILED;
 		return;
 	}
+	const char *out = check_output();
 	pid_t pid = fork();
 	if (pid < 0) {
 		check_state = FSVM_CHECK_FAILED;
 		return;
 	}
 	if (pid == 0) {
-		checker_output();
+		checker_output(out);
 		execv(argv[0], argv);
 		_exit(127);
 	}
@@ -1308,6 +1416,7 @@ static int check_poll(struct fsvm_check *c)
 				check_state = FSVM_CHECK_FAILED; /* exFAT: 4 is errors left, anything else did not check */
 			else
 				check_state = FSVM_CHECK_ERRORS;
+			check_output_drop();
 			logline(check_state == FSVM_CHECK_PASSED ? "check passed" :
 				check_state == FSVM_CHECK_ERRORS ? "check found errors" : "check did not run",
 				mounted_dev, 0);
@@ -1325,6 +1434,7 @@ static void check_stop(void)
 		kill(check_pid, SIGKILL);
 		waitpid(check_pid, NULL, 0);
 		check_pid = 0;
+		check_output_drop();
 		logline("check stopped, the volume keeps its dirty mark", mounted_dev, 0);
 	}
 	check_pending = 0;
@@ -1379,11 +1489,12 @@ static int verify_after_repair(const char *dev, uint32_t kind, int64_t deadline_
 	char *fat[] = { "/bin/fsck_msdos", "-n", "-f", (char *)dev, NULL };
 	char *exf[] = { "/bin/fsck.exfat", "-n", (char *)dev, NULL };
 	char **argv = kind == FSVM_FS_EXFAT ? exf : fat;
+	const char *out = check_output();
 	pid_t pid = fork();
 	if (pid < 0)
 		return 0;
 	if (pid == 0) {
-		checker_output();
+		checker_output(out);
 		execv(argv[0], argv);
 		_exit(127);
 	}
@@ -1392,13 +1503,16 @@ static int verify_after_repair(const char *dev, uint32_t kind, int64_t deadline_
 		pid_t r = waitpid(pid, &st, WNOHANG);
 		if (r == pid) {
 			int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-			return code == 0 || (kind == FSVM_FS_VFAT && code == 8 && fat_only_dirty());
+			int sound = code == 0 || (kind == FSVM_FS_VFAT && code == 8 && fat_only_dirty());
+			check_output_drop();
+			return sound;
 		}
 		if (r < 0)
 			return 0;
 		if (now_ms() >= deadline_ms) {
 			kill(pid, SIGKILL);
 			waitpid(pid, NULL, 0);
+			check_output_drop();
 			return 0;
 		}
 		usleep(20 * 1000);
@@ -1441,7 +1555,7 @@ static int check_switch(uint32_t repair_ms)
 		/* Nothing to repair: writable in place. Open files stay open and nothing waits. The driver keeps the dirty
 		 * mark it found at the mount while the volume is mounted (FAT's sbi->dirty, exFAT's persistent flag), which
 		 * is right while it is written, and the orderly unmount marks it clean (do_unmount). */
-		if (!mount(NULL, MNT, NULL, MS_REMOUNT | MOUNT_FLAGS, kind == FSVM_FS_EXFAT ? EXFAT_OPTS : VFAT_OPTS)) {
+		if (!mount(NULL, MNT, NULL, MS_REMOUNT | MOUNT_FLAGS, mount_opts(kind))) {
 			read_only = 0;
 			check_pending = 0;
 			check_state = FSVM_CHECK_NONE;
@@ -1625,147 +1739,6 @@ static int do_unmount(void)
 	return r;
 }
 
-/* ---- Self test (host harness only: fsvm_guest_init_selftest, never in the VM's initramfs) ---- */
-
-#ifdef FSVM_SELFTEST
-
-/* The value of `fsvm.selftest=` on the kernel command line, or -1. pvmfw passes no such argument to a real VM. */
-static int selftest_arg(void)
-{
-	char buf[1024];
-	int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		return -1;
-	ssize_t n = read(fd, buf, sizeof(buf) - 1);
-	close(fd);
-	if (n <= 0)
-		return -1;
-	buf[n] = 0;
-	const char *p = strstr(buf, "fsvm.selftest=");
-	return p ? atoi(p + 14) : -1;
-}
-
-/* Reads the layout, mounts a partition, writes, reads back and lists, and logs one result line for the harness. */
-static void selftest(int want)
-{
-	char line[160];
-	/* fsvm.format=1 or 2: format the disk in the VM first (FAT32 or exFAT), as FSVM_FORMAT does for vold. */
-	char fcmd[1024] = "";
-	int ffd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
-	if (ffd >= 0) {
-		ssize_t n = read(ffd, fcmd, sizeof(fcmd) - 1);
-		fcmd[n > 0 ? n : 0] = 0;
-		close(ffd);
-	}
-	const char *fmt = strstr(fcmd, "fsvm.format=");
-	if (fmt) {
-		snprintf(line, sizeof(line), "%d", do_format((uint32_t)atoi(fmt + 12), 60000));
-		logline("selftest format", line, 0);
-	}
-	int r = read_layout();
-	snprintf(line, sizeof(line), "%d table %u count %u", r, layout.h.table, layout.h.count);
-	logline("selftest layout", line, 0);
-	for (uint32_t i = 0; !r && i < layout.h.count; i++) {
-		const struct fsvm_layout_entry *e = &layout.e[i];
-		snprintf(line, sizeof(line), "%u start %llu length %llu fs %u label %.*s", e->index,
-			 (unsigned long long)e->start, (unsigned long long)e->length, e->fs_kind, e->label_len, e->label);
-		logline("selftest part", line, 0);
-	}
-	const struct fsvm_layout_entry *pick = NULL;
-	for (uint32_t i = 0; !r && i < layout.h.count; i++)
-		if (layout.e[i].fs_kind && (want == 255 || layout.e[i].index == (uint32_t)want))
-			pick = pick ? pick : &layout.e[i];
-	if (!pick) {
-		logline("selftest result", r ? "layout refused" : "nothing to mount", 0);
-		return;
-	}
-	/* fsvm.checklater=1: as fsvmd mounts cards now (MOUNT flags bit 1), a dirty volume read-only first, then the
-	 * check, a handle open across the switch, and the switch. */
-	char cmd[1024] = "";
-	int cfd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
-	if (cfd >= 0) {
-		ssize_t n = read(cfd, cmd, sizeof(cmd) - 1);
-		cmd[n > 0 ? n : 0] = 0;
-		close(cfd);
-	}
-	int later = strstr(cmd, "fsvm.checklater=1") != NULL;
-	int64_t t0 = now_ms();
-	r = do_mount(pick->index, pick->start, pick->length, 0, later ? 0 : 20000, later);
-	snprintf(line, sizeof(line), "%d after %lld ms, read-only %d, was dirty %d, check pending %d", r,
-		 (long long)(now_ms() - t0), read_only, was_dirty, check_pending);
-	logline("selftest mount", line, 0);
-	if (r) {
-		logline("selftest result", "mount failed", 0);
-		return;
-	}
-	if (check_pending) {
-		/* The window: no write reaches the volume. */
-		int fd = open(MNT "/fsvm-window.txt", O_CREAT | O_WRONLY | O_CLOEXEC, 0660);
-		snprintf(line, sizeof(line), "%d errno %d", fd >= 0, fd >= 0 ? 0 : errno);
-		logline("selftest write while checking", line, 0);
-		if (fd >= 0)
-			close(fd);
-		/* A file open across the switch, read-only as everything in the window. */
-		uint64_t h = 0;
-		DIR *rd = opendir(MNT);
-		struct dirent *de0;
-		char first[256] = "";
-		while (rd && (de0 = readdir(rd)))
-			if (de0->d_type == DT_REG) {
-				snprintf(first, sizeof(first), "%s", de0->d_name);
-				break;
-			}
-		if (rd)
-			closedir(rd);
-		int have = first[0] && !handle_open(first, 0, &h);
-		struct fsvm_check c = { 0, 0 };
-		while (!check_poll(&c) && c.state == FSVM_CHECK_RUNNING)
-			usleep(100 * 1000);
-		snprintf(line, sizeof(line), "state %u after %u ms", c.state, c.elapsed_ms);
-		logline("selftest check", line, 0);
-		int sr = check_switch(20000);
-		uint8_t one;
-		int readable = have && handle_lookup(h) > 0 && pread(handle_lookup(h), &one, 1, 0) >= 0;
-		snprintf(line, sizeof(line), "%d read-only %d, open file %s", sr, read_only,
-			 !have ? "none" : readable ? "readable" : "lost");
-		logline("selftest switch", line, 0);
-		if (have)
-			handle_close(h);
-	}
-	int ok = 1;
-	if (!read_only) {
-		static const char msg[] = "fsvm selftest\n";
-		char back[sizeof(msg)];
-		int fd = open(MNT "/fsvm-selftest.txt", O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0660);
-		ok = fd >= 0 && write(fd, msg, sizeof(msg)) == (ssize_t)sizeof(msg) && !fsync(fd) &&
-		     pread(fd, back, sizeof(back), 0) == (ssize_t)sizeof(back) && !memcmp(back, msg, sizeof(msg));
-		if (fd >= 0)
-			close(fd);
-		/* An open file stays readable and writable through its handle after its name went (OPEN, CLOSE). */
-		uint64_t h = 0;
-		int hfd = -1;
-		ok = ok && !handle_open("fsvm-selftest.txt", 1, &h) && (hfd = handle_lookup(h)) > 0 &&
-		     !unlink(MNT "/fsvm-selftest.txt") && pwrite(hfd, "x", 1, 0) == 1 && pread(hfd, back, 1, 0) == 1 &&
-		     back[0] == 'x' && !handle_close(h) && handle_lookup(h) < 0;
-	}
-	unsigned entries = 0;
-	DIR *d = opendir(MNT);
-	struct dirent *de;
-	while (d && (de = readdir(d)))
-		entries++;
-	if (d)
-		closedir(d);
-	struct statfs sf;
-	ok = ok && d && !statfs(MNT, &sf);
-	snprintf(line, sizeof(line), "%s, %u entries, %llu free blocks", ok ? "ok" : "failed", entries,
-		 ok ? (unsigned long long)sf.f_bfree : 0ULL);
-	logline("selftest result", line, 0);
-	/* The orderly stop fsvmd asks for: written back, unmounted, clean. */
-	snprintf(line, sizeof(line), "%d", do_unmount());
-	logline("selftest unmount", line, 0);
-}
-#endif
-
 static void write_proc(const char *path, const char *value)
 {
 	int fd = open(path, O_WRONLY | O_CLOEXEC);
@@ -1939,6 +1912,10 @@ static void accept_loop(int ls)
 	}
 }
 
+#ifdef FSVM_SELFTEST
+static void selftest_main(void); /* guest/selftest.c */
+#endif
+
 int main(void)
 {
 	mkdir("/dev", 0755);
@@ -1974,13 +1951,7 @@ int main(void)
 	write_proc("/proc/sys/vm/dirty_background_bytes", "2097152");
 
 #ifdef FSVM_SELFTEST
-	int want = selftest_arg();
-	if (want >= 0) {
-		if (!select_disk(0))
-			selftest(want);
-		sync();
-		reboot(RB_POWER_OFF);
-	}
+	selftest_main();
 #endif
 
 	int ls = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -1997,3 +1968,9 @@ int main(void)
 	accept_loop(ls);
 	return 0;
 }
+
+/* The self test (fsvm_guest_init_selftest) and the listing check of the host tests, in no image. Last in the file, so
+ * that editing them moves no line above, nor the build ID of the shipped /init. */
+#if defined(FSVM_SELFTEST) || defined(FSVM_LISTING_CHECK)
+#include "selftest.c"
+#endif

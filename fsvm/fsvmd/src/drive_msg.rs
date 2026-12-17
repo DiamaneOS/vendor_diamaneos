@@ -21,7 +21,7 @@
 //!
 //! ```text
 //! <id> DISKS <n>                                + n descriptors: the drive's disks, in --disk order
-//! <id> ATTACH <k> <gid> <owner-uid> <0|1 read-only> <vfat|exfat> <volume>
+//! <id> ATTACH <k> <gid> <owner-uid> <0|1 read-only> <vfat|exfat> <FAT time offset, minutes east> <volume>
 //!                                               + /dev/fuse (mounted by vold) and the pipe to vold
 //! <id> DETACH <k> <0|1 orderly>
 //! <id> FORMAT <k> <vfat|exfat>
@@ -56,7 +56,8 @@ pub const FORMAT_UNCERTAIN_STOPPED: i32 = 4003;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     Disks { count: usize },
-    Attach { disk: usize, gid: u32, owner_uid: u32, read_only: bool, fs: u32, volume: String },
+    /// `time_offset`: minutes east of UTC of a FAT volume's times, vold's as for its stock FAT mounts.
+    Attach { disk: usize, gid: u32, owner_uid: u32, read_only: bool, fs: u32, time_offset: i16, volume: String },
     Detach { disk: usize, orderly: bool },
     Format { disk: usize, fs: u32 },
     Repair { disk: usize },
@@ -81,6 +82,20 @@ fn number<T: std::str::FromStr>(s: &str) -> Result<T, String> {
         return Err(format!("not a number: {s:?}"));
     }
     s.parse().map_err(|_| format!("out of range: {s}"))
+}
+
+/// A FAT time offset in minutes east of UTC: plain decimal digits after an optional minus, at most a day either way
+/// (Linux's FAT driver takes no more).
+pub fn time_offset(s: &str) -> Result<i16, String> {
+    let (negative, digits) = match s.strip_prefix('-') {
+        Some(d) => (true, d),
+        None => (false, s),
+    };
+    let minutes: u16 = number(digits)?;
+    if minutes > 24 * 60 || (negative && minutes == 0) {
+        return Err(format!("time offset {s}"));
+    }
+    Ok(if negative { -(minutes as i16) } else { minutes as i16 })
 }
 
 fn flag(s: &str) -> Result<bool, String> {
@@ -153,13 +168,14 @@ pub fn parse(bytes: &[u8], fds: usize, disks: usize) -> Result<(u32, Request), S
             }
             Request::Disks { count }
         }
-        ("ATTACH", 7) => Request::Attach {
+        ("ATTACH", 8) => Request::Attach {
             disk: disk(f[1])?,
             gid: number(f[2])?,
             owner_uid: number(f[3])?,
             read_only: flag(f[4])?,
             fs: fs_kind(f[5])?,
-            volume: name(f[6])?,
+            time_offset: time_offset(f[6])?,
+            volume: name(f[7])?,
         },
         ("DETACH", 3) => Request::Detach { disk: disk(f[1])?, orderly: flag(f[2])? },
         ("FORMAT", 3) => Request::Format { disk: disk(f[1])?, fs: fs_kind(f[2])? },
@@ -235,13 +251,37 @@ mod tests {
     fn requests() {
         assert_eq!(parse(b"DISKS 2", 2, 0), Ok(Request::Disks { count: 2 }));
         assert_eq!(
-            parse(b"ATTACH 1 1023 10075 0 vfat public:179,2", 2, 2),
-            Ok(Request::Attach { disk: 1, gid: 1023, owner_uid: 10075, read_only: false, fs: FS_VFAT, volume: "public:179,2".into() })
+            parse(b"ATTACH 1 1023 10075 0 vfat 330 public:179,2", 2, 2),
+            Ok(Request::Attach {
+                disk: 1,
+                gid: 1023,
+                owner_uid: 10075,
+                read_only: false,
+                fs: FS_VFAT,
+                time_offset: 330,
+                volume: "public:179,2".into()
+            })
         );
+        assert!(matches!(parse(b"ATTACH 0 1023 0 1 exfat -480 public:8,1", 2, 1), Ok(Request::Attach { time_offset: -480, .. })));
+        // An ATTACH without a time offset is refused.
+        assert!(parse(b"ATTACH 1 1023 10075 0 vfat public:179,2", 2, 2).is_err());
         assert_eq!(parse(b"DETACH 0 1", 0, 2), Ok(Request::Detach { disk: 0, orderly: true }));
         assert_eq!(parse(b"FORMAT 1 exfat", 0, 2), Ok(Request::Format { disk: 1, fs: FS_EXFAT }));
         assert_eq!(parse(b"REPAIR 0", 1, 1), Ok(Request::Repair { disk: 0 }));
         assert_eq!(parse(b"CANCEL 0", 0, 1), Ok(Request::Cancel { disk: 0 }));
+    }
+
+    /// A FAT time offset: what vold prints for an int16 of minutes, within a day either way.
+    #[test]
+    fn time_offsets() {
+        assert_eq!(super::time_offset("0"), Ok(0));
+        assert_eq!(super::time_offset("330"), Ok(330));
+        assert_eq!(super::time_offset("-570"), Ok(-570));
+        assert_eq!(super::time_offset("1440"), Ok(1440));
+        assert_eq!(super::time_offset("-1440"), Ok(-1440));
+        for bad in ["1441", "-1441", "-0", "+60", "--60", "060", "", "-", "6 0", "32768"] {
+            assert!(super::time_offset(bad).is_err(), "{bad:?}");
+        }
     }
 
     /// Every request carries an ID, and its answer the same one: a late answer cannot pass for a later request's.
@@ -266,7 +306,7 @@ mod tests {
     #[test]
     fn refused() {
         // DISKS first and once, at most MAX_DISKS.
-        assert!(parse(b"ATTACH 0 1023 0 0 vfat public:179,1", 2, 0).is_err());
+        assert!(parse(b"ATTACH 0 1023 0 0 vfat 0 public:179,1", 2, 0).is_err());
         assert!(parse(b"DISKS 2", 2, 2).is_err());
         assert!(parse(b"DISKS 0", 0, 0).is_err());
         assert!(parse(b"DISKS 5", 5, 0).is_err());
@@ -274,8 +314,8 @@ mod tests {
         assert!(parse(b"DETACH 2 1", 0, 2).is_err());
         assert!(parse(b"REPAIR 4", 1, 2).is_err());
         // Descriptors must match.
-        assert!(parse(b"ATTACH 0 1023 0 0 vfat public:179,1", 1, 1).is_err());
-        assert!(parse(b"ATTACH 0 1023 0 0 vfat public:179,1", 3, 1).is_err());
+        assert!(parse(b"ATTACH 0 1023 0 0 vfat 0 public:179,1", 1, 1).is_err());
+        assert!(parse(b"ATTACH 0 1023 0 0 vfat 0 public:179,1", 3, 1).is_err());
         assert!(parse(b"DETACH 0 1", 1, 1).is_err());
         assert!(parse(b"DISKS 2", 1, 0).is_err());
         assert!(parse(b"REPAIR 0", 0, 1).is_err());
@@ -287,11 +327,11 @@ mod tests {
         assert!(parse(b"DETACH 0 1 ", 0, 1).is_err());
         assert!(parse(b"DETACH  0 1", 0, 1).is_err());
         assert!(parse(b"FORMAT 0 ntfs", 0, 1).is_err());
-        assert!(parse(b"ATTACH 0 1023 0 0 - public:179,1", 2, 1).is_err());
-        assert!(parse(b"ATTACH 0 99999999999 0 0 vfat public:179,1", 2, 1).is_err());
-        assert!(parse(b"ATTACH 0 1023 0 0 vfat ../x", 2, 1).is_err());
-        assert!(parse(b"ATTACH 0 1023 0 0 vfat a\nb", 2, 1).is_err());
-        assert!(parse("ATTACH 0 1023 0 0 vfat pübl".as_bytes(), 2, 1).is_err());
+        assert!(parse(b"ATTACH 0 1023 0 0 - 0 public:179,1", 2, 1).is_err());
+        assert!(parse(b"ATTACH 0 99999999999 0 0 vfat 0 public:179,1", 2, 1).is_err());
+        assert!(parse(b"ATTACH 0 1023 0 0 vfat 0 ../x", 2, 1).is_err());
+        assert!(parse(b"ATTACH 0 1023 0 0 vfat 0 a\nb", 2, 1).is_err());
+        assert!(parse("ATTACH 0 1023 0 0 vfat 0 pübl".as_bytes(), 2, 1).is_err());
         assert!(parse(b"DETACH", 0, 1).is_err());
         assert!(parse(b"", 0, 1).is_err());
         assert!(parse(&[b'D'; MAX_REQUEST + 1], 0, 1).is_err());
@@ -314,7 +354,7 @@ mod tests {
     fn answers() {
         assert_eq!(answer(1, &Request::Disks { count: 1 }, 0), "1 K 0");
         assert_eq!(answer(2, &Request::Detach { disk: 1, orderly: true }, 3), "2 D 1 3");
-        assert_eq!(answer(3, &Request::Attach { disk: 0, gid: 0, owner_uid: 0, read_only: false, fs: 1, volume: "v".into() }, 11), "3 A 0 11");
+        assert_eq!(answer(3, &Request::Attach { disk: 0, gid: 0, owner_uid: 0, read_only: false, fs: 1, time_offset: 0, volume: "v".into() }, 11), "3 A 0 11");
         assert_eq!(answer(4, &Request::Format { disk: 2, fs: 1 }, 0), "4 F 2 0");
         assert_eq!(answer(5, &Request::Repair { disk: 0 }, 16), "5 R 0 16");
         assert_eq!(answer(6, &Request::Cancel { disk: 3 }, 0), "6 C 3 0");

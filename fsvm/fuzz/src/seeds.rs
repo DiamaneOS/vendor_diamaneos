@@ -71,7 +71,7 @@ impl W {
     pub fn dir_page(&mut self, entries: &[(u8, u64, bool)]) -> &mut Self {
         self.u8(0).u8(entries.len() as u8).u8(1).u8(1);
         for &(name, node, dir) in entries {
-            self.attr(node, dir, 100).name(name).u8(1);
+            self.attr(node, dir, 0).name(name).u8(1); // a listing carries the kind only
         }
         self
     }
@@ -200,7 +200,7 @@ pub fn client_seed() -> Vec<u8> {
     ops.u8(2).u8(0).name(0).u8(1).u64(2048).u64(DISK - 2048).u8(1).u8(1).u16(0); // mount, writable, FAT
     ops.u8(7).u8(0).name(3); // lookup DCIM
     ops.u8(8).u8(0).name(0); // getattr
-    ops.u8(9).u8(0).name(0); // list
+    ops.u8(9).u8(0).name(0).u8(0); // list: one page
     ops.u8(10).u8(0).name(0).u32(4096).u64(0); // read
     ops.u8(12).u8(0).name(0).u32(4096).u64(0); // write
     ops.u8(14).u8(0).name(0).u8(0); // open for writing

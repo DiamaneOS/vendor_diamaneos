@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 struct Req {
     op: u16,
     id: u32,
+    arg: u64,
     len: u32,
 }
 
@@ -35,13 +36,14 @@ fn read_req(s: &mut UnixStream) -> Option<Req> {
     let le32 = |at: usize| u32::from_le_bytes(h[at..at + 4].try_into().unwrap());
     let op = u16::from_le_bytes([h[4], h[5]]);
     let (id, name_len, len, name2_len) = (le32(8), le32(12), le32(40), le32(44));
+    let arg = u64::from_le_bytes(h[32..40].try_into().unwrap());
     let mut rest = name_len as usize + name2_len as usize;
     if op == Op::Write as u16 {
         rest += len as usize;
     }
     let mut skip = vec![0u8; rest];
     s.read_exact(&mut skip).ok()?;
-    Some(Req { op, id, len })
+    Some(Req { op, id, arg, len })
 }
 
 fn reply(s: &mut UnixStream, id: u32, status: i32, payload: &[u8]) {
@@ -59,7 +61,7 @@ fn attr(node: u64, kind: Kind, size: u64) -> Attr {
 }
 
 fn quick() -> Deadlines {
-    Deadlines { hello: Duration::from_millis(600), meta: Duration::from_millis(600), io: Duration::from_millis(600), mutate: Duration::from_millis(600), mount: Duration::from_millis(600), listing: Duration::from_secs(30), operation: Duration::from_secs(30) }
+    Deadlines { hello: Duration::from_millis(600), meta: Duration::from_millis(600), io: Duration::from_millis(600), mutate: Duration::from_millis(600), mount: Duration::from_millis(600), operation: Duration::from_secs(30) }
 }
 
 /// Runs `server` against a fresh client and returns the client.
@@ -271,10 +273,20 @@ fn directory_listing_is_cleaned() {
             reply(&mut s, r.id, 0, &body);
         }
     });
-    let l = c.list(1).unwrap();
-    let names: Vec<&str> = l.entries.iter().map(|(n, _)| n.as_str()).collect();
+    let (names, l) = read_all(&mut c, 1).unwrap();
     assert_eq!(names, ["DCIM", "ok", "last"]);
     assert_eq!((l.dropped, l.duplicates), (2, 2));
+}
+
+/// Reads a whole directory page by page, as fsvmd does while the kernel goes on asking.
+fn read_all(c: &mut Client<StreamTransport<UnixStream>>, dir: u64) -> Result<(Vec<String>, DirStream), CallError> {
+    let mut l = DirStream::default();
+    let mut names = Vec::new();
+    while let Some(cookie) = l.next {
+        let page = c.read_dir_page(dir, cookie)?;
+        names.extend(l.take(page).into_iter().map(|(n, _)| n));
+    }
+    Ok((names, l))
 }
 
 #[test]
@@ -285,11 +297,12 @@ fn directory_cookie_must_advance() {
             reply(&mut s, r.id, 0, &encode_dir_page(3, &[(b"same", a)]));
         }
     });
-    assert!(matches!(c.list(1), Err(CallError::Broken(_))));
+    assert!(matches!(read_all(&mut c, 1), Err(CallError::Broken(_))));
 }
 
+/// A directory without end is read only as far as asked, a page per call, and its memory is counted per name.
 #[test]
-fn endless_directory_is_capped() {
+fn endless_directory_is_read_as_asked() {
     let mut c = with_server(|mut s| {
         let mut n = 0u64;
         while let Some(r) = read_req(&mut s) {
@@ -300,16 +313,21 @@ fn endless_directory_is_capped() {
             reply(&mut s, r.id, 0, &encode_dir_page(n, &entries));
         }
     });
-    c.deadlines.meta = Duration::from_secs(2);
-    let l = c.list(1).unwrap();
-    assert!(l.truncated);
-    // The memory cap ends it before the entry cap.
-    assert!(l.bytes <= MAX_LISTING_BYTES && l.entries.len() < MAX_DIR_ENTRIES);
-    assert!(l.bytes + 100 > MAX_LISTING_BYTES);
+    let mut l = DirStream::default();
+    let mut shown = 0;
+    for page in 1..=3u64 {
+        let p = c.read_dir_page(1, l.next.unwrap()).unwrap();
+        shown += l.take(p).len();
+        assert_eq!(l.next, Some(page));
+    }
+    assert_eq!(shown, 3 * MAX_DIR_ENTRIES_PER_PAGE as usize);
+    assert_eq!(l.bytes(), shown * DIR_SEEN_COST);
 }
 
+/// Every page of a slow directory gets its own deadline within the request's: past the request's end a page is not
+/// asked for (OutOfTime, EIO for Android), and nothing is ever shown as the directory's end but its end.
 #[test]
-fn slow_directory_has_one_total_deadline() {
+fn slow_directory_ends_with_its_request() {
     let mut c = with_server(|mut s| {
         let mut n = 0u64;
         while let Some(r) = read_req(&mut s) {
@@ -320,16 +338,11 @@ fn slow_directory_has_one_total_deadline() {
         }
     });
     c.deadlines.meta = Duration::from_secs(1);
-    c.deadlines.listing = Duration::from_secs(2);
     let t = std::time::Instant::now();
-    let l = c.list(1);
-    // Each page in time, but the whole listing is cut at its deadline: either shorter, or a broken session when the
-    // deadline ended inside a page.
-    assert!(t.elapsed() < Duration::from_secs(4));
-    match l {
-        Ok(l) => assert!(l.truncated && l.entries.len() < 10),
-        Err(e) => assert!(matches!(e, CallError::Broken(_))),
-    }
+    c.op_deadline = Some(t + Duration::from_secs(2));
+    let l = read_all(&mut c, 1);
+    assert!(t.elapsed() < Duration::from_secs(3));
+    assert!(matches!(l, Err(CallError::OutOfTime)), "{l:?}");
 }
 
 #[test]
@@ -380,10 +393,10 @@ fn random_replies_never_panic_or_hang() {
                 }
             }
         });
-        c.deadlines = Deadlines { hello: Duration::from_millis(150), meta: Duration::from_millis(150), io: Duration::from_millis(150), mutate: Duration::from_millis(150), mount: Duration::from_millis(150), listing: Duration::from_secs(30), operation: Duration::from_secs(30) };
+        c.deadlines = Deadlines { hello: Duration::from_millis(150), meta: Duration::from_millis(150), io: Duration::from_millis(150), mutate: Duration::from_millis(150), mount: Duration::from_millis(150), operation: Duration::from_secs(30) };
         let t = Instant::now();
         let _ = c.getattr(2);
-        let _ = c.list(1);
+        let _ = c.read_dir_page(1, 0);
         let _ = c.read(2, 0, 256);
         let _ = c.statfs();
         let _ = c.hello();
@@ -426,6 +439,44 @@ fn layout_server(payload: Vec<u8>, mount_reply: Vec<u8>) -> Client<StreamTranspo
             }
         }
     })
+}
+
+/// A CLOSE the VM answers with EBADF: the handle is closed already (the repair in the switch closes the handles of
+/// files it removed or replaced). Any other error stays one.
+#[test]
+fn close_of_a_handle_closed_already() {
+    let mut c = with_server(move |mut s| {
+        let mut errors = [-errno::EBADF, -errno::EIO].into_iter();
+        while let Some(r) = read_req(&mut s) {
+            let e = if r.op == Op::Close as u16 { errors.next().unwrap_or(-errno::EINVAL) } else { -errno::EINVAL };
+            reply(&mut s, r.id, e, &[]);
+        }
+    });
+    assert!(c.close_handle(7).is_ok());
+    assert!(matches!(c.close_handle(8), Err(CallError::Errno(errno::EIO))));
+    assert!(!c.is_broken());
+}
+
+/// MOUNT carries the partition index in its argument's low half and the FAT time offset, signed, in its high half.
+#[test]
+fn mount_carries_the_fat_time_offset() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut c = with_server(move |mut s| {
+        while let Some(r) = read_req(&mut s) {
+            if r.op == Op::Mount as u16 {
+                tx.send(r.arg).unwrap();
+                reply(&mut s, r.id, 0, &hello_payload(FS_VFAT, false));
+            } else {
+                reply(&mut s, r.id, -errno::EINVAL, &[]);
+            }
+        }
+    });
+    for (offset, index) in [(0i16, 2u32), (330, 1), (-570, 7), (1440, 0), (-1440, u32::MAX)] {
+        c.fat_time_offset_min = offset;
+        c.mount_check_later(index, 2048, 100_000, FS_VFAT).unwrap();
+        let arg = rx.recv().unwrap();
+        assert_eq!((arg as u32, (arg >> 32) as u32 as i32), (index, offset as i32));
+    }
 }
 
 #[test]
@@ -648,5 +699,18 @@ fn etimedout_only_for_check() {
         Op::Open, Op::Close, Op::Check, Op::Disk, Op::Format] {
         let want = if op == Op::Check { errno::ETIMEDOUT } else { errno::EIO };
         assert_eq!(errno::for_op(op, errno::ETIMEDOUT), want, "{op:?}");
+    }
+}
+
+/// EBADF stays for CLOSE only (fsvmd reads it there), every other operation answers EIO.
+#[test]
+fn ebadf_only_for_close() {
+    use fsvm_proto::Op;
+    for op in [Op::Hello, Op::Lookup, Op::Getattr, Op::Readdir, Op::Read, Op::Write,
+        Op::Create, Op::Mkdir, Op::Unlink, Op::Rmdir, Op::Rename, Op::Truncate, Op::SetMtime,
+        Op::Statfs, Op::Fsync, Op::Forget, Op::Layout, Op::Mount, Op::Unmount, Op::Dirty,
+        Op::Open, Op::Close, Op::Check, Op::Disk, Op::Format] {
+        let want = if op == Op::Close { errno::EBADF } else { errno::EIO };
+        assert_eq!(errno::for_op(op, errno::EBADF), want, "{op:?}");
     }
 }

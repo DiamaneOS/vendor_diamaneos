@@ -24,7 +24,7 @@
 #include <stdint.h>
 
 #define FSVM_PORT 5690u
-#define FSVM_VERSION 7u
+#define FSVM_VERSION 8u
 #define FSVM_REQ_MAGIC 0x32564d46u /* "FMV2" */
 #define FSVM_RSP_MAGIC 0x32524d46u /* "FMR2" */
 
@@ -32,7 +32,7 @@ enum {
 	FSVM_HELLO = 1,
 	FSVM_LOOKUP = 2,
 	FSVM_GETATTR = 3,
-	FSVM_READDIR = 4,
+	FSVM_READDIR = 4, /* entries carry the node id and kind only, size and time are 0 (LOOKUP has them) */
 	FSVM_READ = 5,
 	FSVM_WRITE = 6,
 	FSVM_CREATE = 7,
@@ -46,7 +46,8 @@ enum {
 	FSVM_FSYNC = 15,
 	FSVM_FORGET = 16,
 	FSVM_LAYOUT = 17, /* the partitions this VM read from its disk (layout.rs) */
-	FSVM_MOUNT = 18,  /* arg: partition index (0: whole disk), node: start, node2: length, flags bit 0: read-only,
+	FSVM_MOUNT = 18,  /* arg: partition index (0: whole disk) in bits 0-31, a FAT volume's time offset in minutes east
+			   * of UTC in bits 32-63 (signed, at most a day), node: start, node2: length, flags bit 0: read-only,
 			   * bit 1: check later (a volume marked dirty is mounted read-only at once and checked through
 			   * FSVM_CHECK), len: milliseconds the filesystem check before the mount may take (0: no check) */
 	FSVM_UNMOUNT = 19, /* write everything back and unmount (the filesystem is marked clean), before a stop */
@@ -149,7 +150,7 @@ struct fsvm_statfs {
 } __attribute__((packed));
 
 struct fsvm_dir_page {
-	uint64_t next_cookie;
+	uint64_t next_cookie; /* the directory position (telldir) of the next page, 0 at the end */
 	uint32_t count;
 	uint32_t reserved;
 } __attribute__((packed));

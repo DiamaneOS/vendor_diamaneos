@@ -106,6 +106,8 @@ struct Args {
     repair_mib: u32,
     /// A drive's partitions, each a disk of its VM (`--disk`).
     disks: Vec<drive_msg::DiskSpec>,
+    /// Minutes east of UTC of a FAT volume's times (`--time-offset`), vold's as for its stock FAT mounts.
+    time_offset: i16,
 }
 
 fn parse_args() -> Result<Args> {
@@ -124,6 +126,7 @@ fn parse_args() -> Result<Args> {
         meta_bytes: 0,
         repair_mib: 0,
         disks: Vec::new(),
+        time_offset: 0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -148,6 +151,7 @@ fn parse_args() -> Result<Args> {
             "--length" => a.length = val()?.parse()?,
             "--meta-bytes" => a.meta_bytes = val()?.parse()?,
             "--repair-mib" => a.repair_mib = val()?.parse()?,
+            "--time-offset" => a.time_offset = drive_msg::time_offset(&val()?).map_err(|e| anyhow!(e))?,
             "--fs" => {
                 a.fs = match val()?.as_str() {
                     "vfat" => FS_VFAT,
@@ -407,6 +411,9 @@ fn repair_memory_mib(args: &Args) -> u32 {
 const PROBE_KEEP: Duration = Duration::from_secs(3);
 const FORMAT_KEEP: Duration = Duration::from_secs(25);
 const SERVE_KEEP: Duration = Duration::from_secs(10);
+/// The least time a new VM after a broken session is started in (fs::Session::restart_needs): SERVE_KEEP for the
+/// partition check and the mount, and room for the VM's start before it.
+pub const RESTART_NEEDS: Duration = Duration::from_secs(20);
 
 /// A repair with no time limit: the VM checks and repairs the volume (as a mount with a check, with no budget), mounts
 /// it writable and unmounts it cleanly. vold has taken the volume from apps for it and waits outside its lock. "OK" on
@@ -527,6 +534,7 @@ struct Served {
     start: u64,
     length: u64,
     fs: u32,
+    time_offset: i16,
     volume: String,
     vm: Option<vm::Vm>,
 }
@@ -569,6 +577,7 @@ impl Served {
             start: self.start,
             length: self.length,
             fs: self.fs,
+            time_offset: self.time_offset,
         };
         let mounted = mount_on(client, &spec, deadline)?;
         self.vm = Some(vm);
@@ -586,6 +595,8 @@ struct MountSpec {
     start: u64,
     length: u64,
     fs: u32,
+    /// Minutes east of UTC of a FAT volume's times.
+    time_offset: i16,
 }
 
 /// On a fresh session with the volume's disk: checks the partition is still where the probe found it, with the
@@ -610,6 +621,7 @@ fn mount_on(mut client: VmClient, m: &MountSpec, deadline: Instant) -> Result<(V
     let remaining = left(deadline)?;
     ensure!(remaining > MOUNT_MIN, "no time left to mount");
     client.deadlines.mount = remaining;
+    client.fat_time_offset_min = m.time_offset;
     let hello = if m.read_only {
         client.mount(part.index, part.start, part.length, true, part.fs_kind, Duration::ZERO)
     } else {
@@ -682,6 +694,10 @@ impl fs::Session for Served {
         self.bring_up(deadline)
     }
 
+    fn restart_needs(&self) -> Duration {
+        RESTART_NEEDS
+    }
+
     fn stop_vm(&mut self, within: Duration) {
         if let Some(vm) = self.vm.take() {
             vm.stop_and_wait(within);
@@ -719,6 +735,7 @@ fn serve(args: &Args, disk: File, pipe: File) -> Result<()> {
         start: args.start,
         length: args.length,
         fs: args.fs,
+        time_offset: args.time_offset,
         volume: args.volume.clone(),
         vm: None,
     };

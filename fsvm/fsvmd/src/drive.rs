@@ -230,6 +230,11 @@ impl fs::Session for PartSession {
         self.bring_up(deadline)
     }
 
+    /// The drive's VM may have to start again too.
+    fn restart_needs(&self) -> Duration {
+        crate::RESTART_NEEDS
+    }
+
     /// The drive's VM serves the other partitions on: only this session ends (fs::Closer shuts it down).
     fn stop_vm(&mut self, _within: Duration) {}
 
@@ -262,6 +267,7 @@ fn serve_part(
     owner_uid: u32,
     read_only: bool,
     fs_kind: u32,
+    time_offset: i16,
     volume: String,
     fuse_dev: File,
 ) {
@@ -276,6 +282,7 @@ fn serve_part(
         start: 0,
         length: bytes / 512,
         fs: fs_kind,
+        time_offset,
     };
     let listings = drive.listings.clone();
     let mut session = PartSession { drive, k, mount, volume: volume.clone(), pipe: part.pipe.clone() };
@@ -595,7 +602,7 @@ pub fn run(name: &str, specs: &[DiskSpec], block_size: u32, writable: bool, ctl:
 fn handle(drive: &Arc<Drive>, slots: &Arc<Mutex<Slots>>, id: u32, req: &Request, mut fds: Vec<File>, writable: bool) -> String {
     let value = match req {
         Request::Disks { .. } => libc::EINVAL,
-        Request::Attach { disk, gid, owner_uid, read_only, fs, volume } => {
+        Request::Attach { disk, gid, owner_uid, read_only, fs, time_offset, volume } => {
             let k = *disk;
             let pipe_file = fds.pop();
             let fuse_dev = fds.pop();
@@ -618,10 +625,11 @@ fn handle(drive: &Arc<Drive>, slots: &Arc<Mutex<Slots>>, id: u32, req: &Request,
                         let read_only = s.modes[k].attach(*read_only, writable);
                         drop(s);
                         let drive = drive.clone();
-                        let (gid, owner_uid, fs, volume) = (*gid, *owner_uid, *fs, volume.clone());
+                        let (gid, owner_uid, fs, time_offset, volume) =
+                            (*gid, *owner_uid, *fs, *time_offset, volume.clone());
                         info!("volume {volume}: serving disk {k} of the drive");
                         std::thread::spawn(move || {
-                            serve_part(drive, part, k, gid, owner_uid, read_only, fs, volume, fuse_dev)
+                            serve_part(drive, part, k, gid, owner_uid, read_only, fs, time_offset, volume, fuse_dev)
                         });
                         0
                     }

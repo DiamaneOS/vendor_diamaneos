@@ -158,18 +158,15 @@ pub fn assert_statfs(s: &Statfs) {
     assert_eq!(s.namemax, 255);
 }
 
-/// A whole listing: within its entry and memory caps, no two names that collide without case, every entry sound.
-pub fn assert_listing(l: &Listing) {
-    assert!(l.entries.len() <= 65536, "{} entries kept", l.entries.len());
-    let bytes: usize = l.entries.iter().map(|(n, _)| n.len() + 64).sum();
-    assert_eq!(bytes, l.bytes, "listing bytes miscounted");
-    assert!(l.bytes <= 4 << 20, "listing of {} bytes kept", l.bytes);
-    let mut keys = HashSet::new();
-    for (name, a) in &l.entries {
+/// Entries a listing shows from one more page: every entry sound, and no two names of the whole listing (`keys`)
+/// that collide without case. The listing's memory counts every name shown.
+pub fn assert_listed(l: &DirStream, taken: &[(String, Attr)], keys: &mut HashSet<String>) {
+    for (name, a) in taken {
         assert_name(name);
         assert_attr(a);
         assert!(keys.insert(name.to_lowercase()), "two entries named {name:?} without case");
     }
+    assert_eq!(l.bytes(), keys.len() * DIR_SEEN_COST, "listing memory miscounted");
 }
 
 /// A partition layout vold may act on: every range inside the disk and clear of the tables, no overlaps, a small
@@ -301,16 +298,14 @@ pub fn decoders(data: &[u8]) -> bool {
                 }
                 Err(_) => false,
             };
-            let mut l = Listing::default();
-            let mut seen = HashSet::new();
+            let mut l = DirStream::default();
+            let mut keys = HashSet::new();
             for chunk in b.chunks((b.len() / pages as usize).max(1)) {
                 if let Ok(p) = decode_dir_page(chunk) {
-                    if !l.add_page(p, &mut seen) {
-                        break;
-                    }
+                    let taken = l.take(p);
+                    assert_listed(&l, &taken, &mut keys);
                 }
             }
-            assert_listing(&l);
             accepted
         }
         4 | 5 => {
@@ -700,7 +695,7 @@ impl Transport for ScriptedVm<'_> {
 
 pub fn quick_deadlines() -> Deadlines {
     let s = Duration::from_secs(5);
-    Deadlines { hello: s, meta: s, mutate: s, io: s, mount: s, listing: Duration::from_secs(60), operation: Duration::from_secs(60) }
+    Deadlines { hello: s, meta: s, mutate: s, io: s, mount: s, operation: Duration::from_secs(60) }
 }
 
 /// Errnos the client answers: the pass-through set, the client's own for names and sizes, EMFILE for an open and
@@ -764,11 +759,27 @@ pub fn client_session(data: &[u8]) -> (usize, bool) {
             7 => c.lookup(node, &name).map(|a| assert_node_attr(&a)),
             8 => c.getattr(node).map(|a| assert_node_attr(&a)),
             9 => {
+                // A few pages, as the kernel asks for them: one request per page, from cookie 0 on, and cookies that
+                // only move forward.
                 let first = count();
-                let r = c.list(node).map(|l| assert_listing(&l));
-                // Pages within MAX_DIR_PAGES, and cookies that only move forward.
+                let mut l = DirStream::default();
+                let mut keys = HashSet::new();
+                let mut r = Ok(());
+                for _ in 0..o.u8() % 8 + 1 {
+                    let Some(cookie) = l.next else { break };
+                    match c.read_dir_page(node, cookie) {
+                        Ok(p) => {
+                            let taken = l.take(p);
+                            assert_listed(&l, &taken, &mut keys);
+                        }
+                        Err(e) => {
+                            r = Err(e);
+                            break;
+                        }
+                    }
+                }
                 let pages: Vec<Sent> = sent.borrow()[first..].iter().copied().filter(|s| s.op == Op::Readdir as u16).collect();
-                assert!(pages.len() <= MAX_DIR_PAGES, "{} pages asked for one listing", pages.len());
+                assert!(pages.first().is_none_or(|p| p.arg == 0), "a listing did not start at cookie 0");
                 for w in pages.windows(2) {
                     assert!(w[1].arg > w[0].arg, "cookie went back from {} to {}", w[0].arg, w[1].arg);
                 }

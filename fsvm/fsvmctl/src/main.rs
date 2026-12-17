@@ -25,7 +25,7 @@
 
 use fsvm_proto::client::CallError;
 use fsvm_proto::layout::guid_text;
-use fsvm_proto::{CheckState, Client, Deadlines, Kind, StreamTransport, MAX_IO, PORT};
+use fsvm_proto::{CheckState, Client, Deadlines, DirStream, Kind, StreamTransport, MAX_IO, PORT};
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
@@ -162,11 +162,17 @@ fn main() {
         }
         "ls" => {
             let (node, _, _) = resolve(&mut c, hello.root, arg(3));
-            let l = c.list(node).unwrap_or_else(|e| die("list", e));
-            for (name, a) in &l.entries {
-                println!("{} {} {} {}", if a.kind == Kind::Dir { 'd' } else { '-' }, a.size, a.mtime_s, name);
+            let mut l = DirStream::default();
+            let mut shown = 0;
+            while let Some(cookie) = l.next {
+                let page = c.read_dir_page(node, cookie).unwrap_or_else(|e| die("readdir", e));
+                // Listed entries carry their kind only (`stat` has size and time).
+                for (name, a) in l.take(page) {
+                    println!("{} {}", if a.kind == Kind::Dir { 'd' } else { '-' }, name);
+                    shown += 1;
+                }
             }
-            eprintln!("{} entries, {} refused, {} duplicates, truncated {}", l.entries.len(), l.dropped, l.duplicates, l.truncated);
+            eprintln!("{shown} entries, {} refused, {} duplicates", l.dropped, l.duplicates);
         }
         "cat" => {
             let (node, kind, size) = resolve(&mut c, hello.root, arg(3));

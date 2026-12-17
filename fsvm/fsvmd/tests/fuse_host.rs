@@ -271,12 +271,20 @@ fn mounted(mnt: &std::path::Path) -> Result<(), String> {
     println!("fsvmd_fuse_test: a volume asked read-only: no check, no switch, never writable, vold told r");
     slow_lookups(mnt, &target)?;
     println!("fsvmd_fuse_test: a path looked up again on a slow VM: the request ends within its time");
+    forget_batch(mnt, &target)?;
+    println!("fsvmd_fuse_test: the kernel's forgets of 9000 names in one message: the volume serves on");
     no_handle_left(mnt, &target)?;
     println!("fsvmd_fuse_test: the VM out of handles: the app's open gets EMFILE");
+    plain_listing(mnt, &target)?;
+    println!("fsvmd_fuse_test: a listing of 500 names reads the folder only, no lookup per name");
     unlinked_open_file()?;
     println!("fsvmd_fuse_test: an open, unlinked file keeps its kind");
     listings_of_a_drive()?;
     println!("fsvmd_fuse_test: the listings of a drive's partitions share one card's memory");
+    restart_left_to_the_next_request()?;
+    println!("fsvmd_fuse_test: a late break and a failed start leave the new VM to the next request");
+    cleanup_waits_for_the_owed_restart()?;
+    println!("fsvmd_fuse_test: a release and a forget while a new VM is owed wait for it, the volume serves on");
     obb_read(mnt, &target)?;
     println!("fsvmd_fuse_test: an OBB image, mounted read-only: its files open and read");
     Ok(())
@@ -465,7 +473,7 @@ fn slow_lookups(mnt: &std::path::Path, target: &CString) -> Result<(), String> {
     let deep = "d0/d1/d2/d3/d4/d5/d6/d7/f.txt";
     let second = Duration::from_secs(1);
     let deadlines =
-        Deadlines { hello: second, meta: second, mutate: second, io: second, mount: second, listing: 2 * second, operation: 2 * second };
+        Deadlines { hello: second, meta: second, mutate: second, io: second, mount: second, operation: 2 * second };
     let session = RestartWith { files: vec![(deep.into(), b"deep".to_vec())], lookup_delay: Duration::from_millis(300), deadlines };
     let served = serve_at(target, FakeVm::with_files(&[(deep, &b"deep"[..])]), deadlines, false, Box::new(session))?;
     let r = (|| -> Result<(), String> {
@@ -473,14 +481,72 @@ fn slow_lookups(mnt: &std::path::Path, target: &CString) -> Result<(), String> {
         check(std::fs::read(mnt.join(deep)).map_err(|e| e.to_string())? == b"deep", "read before the break")?;
         check(std::fs::read_dir(&dir).map_err(|e| e.to_string())?.count() == 1, "listing before the break")?;
         let _ = served.vm_side.shutdown(std::net::Shutdown::Both);
-        // The kernel knows the path: OPENDIR reaches fsvmd for the deep directory, whose eight names fsvmd looks up
-        // again in the new VM at 300 ms each (the session breaks in this request or in the file's release before).
+        // The kernel knows the path: the first READDIR reaches fsvmd for the deep directory, whose eight names fsvmd
+        // looks up again in the new VM at 300 ms each (the session breaks in this request or in the file's release
+        // before).
         let t = std::time::Instant::now();
         let listing = std::fs::read_dir(&dir).map(|l| l.count());
         let took = t.elapsed();
         check(took < Duration::from_millis(2600), &format!("the request took {took:?}: {listing:?}"))?;
         check(errno_of(&listing) == Some(libc::EIO), &format!("a request past its time: {listing:?}"))?;
         Ok(())
+    })();
+    let closed = unserve(target, served);
+    r?;
+    closed.map(|_| ())
+}
+
+/// More forgets in one kernel message than crosvm's FUSE server took (8194, a reader buffer's worth, past its
+/// max_read): the names of a replaced VM's files, which the kernel drops while a request runs. A forget has no answer,
+/// and an error answer to one ended the FUSE loop and with it the volume (the phone, after its caches were dropped).
+fn forget_batch(mnt: &std::path::Path, target: &CString) -> Result<(), String> {
+    let mut files: Vec<(String, Vec<u8>)> = (0..9000).map(|i| (format!("big/f{i}"), Vec::new())).collect();
+    files.push(("other/a".into(), b"a".to_vec()));
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (n.as_str(), &d[..])).collect();
+    let deadlines = Deadlines::default();
+    let session = RestartWith { files: files.clone(), lookup_delay: Duration::from_secs(1), deadlines };
+    let served = serve_at(target, FakeVm::with_files(&refs), deadlines, false, Box::new(session))?;
+    let r = (|| -> Result<(), String> {
+        // The kernel holds the names in big/ and the folder other/, but no file in other/: a notice about a name in
+        // a folder waits for that folder's lookups to end.
+        for (name, _) in files.iter().filter(|(n, _)| n.starts_with("big/")) {
+            std::fs::metadata(mnt.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        }
+        std::fs::metadata(mnt.join("other")).map_err(|e| format!("other: {e}"))?;
+        let _ = served.vm_side.shutdown(std::net::Shutdown::Both);
+        // The request that finds the session broken: the new VM takes a second for each of its two lookups, while the
+        // kernel drops the names of the old VM's files in big/ and queues a forget for each.
+        let missing = std::fs::metadata(mnt.join("other/x"));
+        check(missing.as_ref().err().map(|e| e.kind()) == Some(std::io::ErrorKind::NotFound), &format!("other/x: {missing:?}"))?;
+        // The FUSE loop reads the queued forgets next, in one message.
+        let a = std::fs::read(mnt.join("other/a")).map_err(|e| format!("other/a after the forgets: {e}"))?;
+        check(a == b"a", "other/a after the forgets")?;
+        match served.end.try_recv() {
+            Ok(end) => Err(format!("the FUSE loop ended: {end}")),
+            Err(_) => Ok(()),
+        }
+    })();
+    let closed = unserve(target, served);
+    r?;
+    closed.map(|_| ())
+}
+
+/// A plain listing through the kernel reads the folder with READDIR, never READDIRPLUS, which would look up every
+/// listed name and take a node for each.
+fn plain_listing(mnt: &std::path::Path, target: &CString) -> Result<(), String> {
+    let files: Vec<(String, Vec<u8>)> = (0..500).map(|i| (format!("many/f{i}"), Vec::new())).collect();
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (n.as_str(), &d[..])).collect();
+    let deadlines = Deadlines::default();
+    let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut vm = FakeVm::with_files(&refs);
+    vm.lookup_counter = Some(lookups.clone());
+    let session = RestartWith { files: files.clone(), lookup_delay: Duration::ZERO, deadlines };
+    let served = serve_at(target, vm, deadlines, false, Box::new(session))?;
+    let r = (|| -> Result<(), String> {
+        let names = std::fs::read_dir(mnt.join("many")).map_err(|e| format!("many: {e}"))?.count();
+        let n = lookups.load(std::sync::atomic::Ordering::SeqCst);
+        check(names == 500, &format!("{names} names listed, not 500"))?;
+        check(n <= 2, &format!("{n} lookups for a listing of 500 names, not one per name"))
     })();
     let closed = unserve(target, served);
     r?;
@@ -529,10 +595,12 @@ fn unlinked_open_file() -> Result<(), String> {
     check(errno_of(&got) == Some(libc::EIO), &format!("getattr of the open, unlinked file: {got:?}, file type {mode:?}"))
 }
 
-/// Review 1b L1: the partitions of one drive hold MAX_OPEN_LISTING_BYTES of open listings together, not each.
+/// Review 1b L1: the partitions of one drive hold MAX_OPEN_LISTING_BYTES of open listings together, not each. A
+/// listing is read page by page as asked, and takes a page and the names it has seen.
 fn listings_of_a_drive() -> Result<(), String> {
-    use fuse::filesystem::FileSystem;
-    // A directory of 12000 names of 200 bytes: about 3 MiB of a listing's 4.
+    use fuse::filesystem::{DirectoryIterator, FileSystem};
+    use fsvm_proto::{DIR_SEEN_COST, MAX_DIR_PAYLOAD, MAX_OPEN_LISTING_BYTES};
+    // A directory of 12000 names of 200 bytes, read to its end: a page and 12000 names seen.
     let many = || {
         let mut vm = FakeVm::new();
         for i in 0..12000u64 {
@@ -548,28 +616,157 @@ fn listings_of_a_drive() -> Result<(), String> {
         let client = Client::new(StreamTransport(our_end), Deadlines::default());
         Ok(fs::FsvmFs::new(client, ROOT_GUEST, false, false, 0, false, false, Box::new(NoRestart)).with_listings(card.clone()))
     };
-    let parts = [part(many())?, part(many())?];
-    let mut open = 0usize;
-    for p in &parts {
+    // Every name once, in order, as the kernel reads it: each READDIR from the offset of the last entry it got.
+    let read_to_end = |p: &fs::FsvmFs, h: u64| -> std::io::Result<usize> {
+        let (mut offset, mut names) = (0u64, 0usize);
         loop {
-            match p.opendir(ctx(), 1, 0) {
-                Ok(_) => open += 1,
-                Err(e) if e.raw_os_error() == Some(libc::ENOMEM) => break,
-                Err(e) => return Err(format!("opendir: {e}")),
+            let mut it = p.readdir(ctx(), 1, h, 64 * 1024, offset)?;
+            let mut got = 0;
+            while let Some(e) = it.next() {
+                if e.offset != offset + 1 || e.name.to_bytes() != format!("{names:0200}").as_bytes() {
+                    return Err(std::io::Error::other(format!("entry {names} at offset {}: {:?}", e.offset, e.name)));
+                }
+                (offset, names, got) = (e.offset, names + 1, got + 1);
             }
-            check(open <= 20, "listings without end")?;
+            if got == 0 {
+                return Ok(names);
+            }
+        }
+    };
+    let parts = [part(many())?, part(many())?];
+    let page = 2 * MAX_DIR_PAYLOAD;
+    let each = page + 12000 * DIR_SEEN_COST;
+    let (mut read, mut refused) = (0usize, None);
+    for p in &parts {
+        while refused.is_none() {
+            let h = match p.opendir(ctx(), 1, 0) {
+                Ok((h, _)) => h.ok_or("opendir without a handle")?,
+                // One partition's own limit of open listings: the next partition goes on.
+                Err(e) if e.raw_os_error() == Some(libc::EMFILE) => break,
+                Err(e) => return Err(format!("opendir: {e}")),
+            };
+            match read_to_end(p, h) {
+                Ok(n) => {
+                    check(n == 12000, &format!("{n} names listed of 12000"))?;
+                    read += 1;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ENOMEM) => refused = Some(h),
+                Err(e) => return Err(format!("readdir: {e}")),
+            }
+            check(read <= 200, "listings without end")?;
         }
     }
-    let each = 12000 * (200 + fsvm_proto::LISTING_ENTRY_COST);
-    check(open * each <= fsvm_proto::MAX_OPEN_LISTING_BYTES, &format!("{open} listings of {each} bytes open on one drive"))?;
-    check(card.used() == open * each, &format!("{} bytes counted for {open} listings", card.used()))?;
+    // The second partition's listings stopped at the card's limit, not at their own.
+    check(refused.is_some(), &format!("{read} listings read to the end on one drive and none refused"))?;
+    check(read * each + page <= MAX_OPEN_LISTING_BYTES && (read + 1) * each > MAX_OPEN_LISTING_BYTES,
+        &format!("{read} listings of {each} bytes read on one drive"))?;
+    check(card.used() == read * each + page, &format!("{} bytes counted for {read} listings and a refused one", card.used()))?;
+    // The refused listing is refused again, the same, never shown shorter.
+    let again = read_to_end(&parts[1], refused.unwrap_or(0));
+    check(errno_of(&again) == Some(libc::ENOMEM), &format!("the refused listing read again: {again:?}"))?;
     // A partition that goes gives its listings' memory back.
     drop(parts);
     check(card.used() == 0, &format!("{} bytes still counted after the partitions went", card.used()))
 }
 
-/// A drive's partition (fsvmd drive.rs PartSession): no new session after a broken one, and giving up ends only this
-/// partition, never the process.
+/// A session whose first start fails (no room for the VM yet) and whose start needs 1.5 s of the request.
+struct LateRestart {
+    starts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    gave_up: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    deadlines: Deadlines,
+    /// Starts refused before one succeeds.
+    refused: usize,
+    /// CLOSE and FORGET calls the new VM gets.
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl fs::Session for LateRestart {
+    fn restart(&mut self, _deadline: std::time::Instant) -> anyhow::Result<(Client<StreamTransport<UnixStream>>, fsvm_proto::Hello)> {
+        if self.starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < self.refused {
+            anyhow::bail!("no room for the VM yet");
+        }
+        let (vm_end, our_end) = UnixStream::pair()?;
+        let mut vm = FakeVm::with_files(&[("a.txt", b"after")]);
+        vm.close_counter = Some(self.calls.clone());
+        vm.forget_counter = Some(self.calls.clone());
+        std::thread::spawn(move || vm.serve(vm_end));
+        let hello = fsvm_proto::Hello { fs_kind: fsvm_proto::FS_VFAT, read_only: false, was_dirty: false, check_pending: false, root: ROOT_GUEST };
+        Ok((Client::new(StreamTransport(our_end), self.deadlines), hello))
+    }
+    fn restart_needs(&self) -> Duration {
+        Duration::from_millis(1500)
+    }
+    fn stop_vm(&mut self, _within: Duration) {}
+    fn give_up(&mut self) {
+        self.gave_up.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A session that breaks late in a request leaves the new VM to the next request, and a start that fails is tried again
+/// by the next request while the restart limit allows. Neither ends the volume.
+fn restart_left_to_the_next_request() -> Result<(), String> {
+    use fuse::filesystem::FileSystem;
+    use std::sync::atomic::Ordering::SeqCst;
+    let deadlines = Deadlines { meta: Duration::from_millis(1200), operation: Duration::from_secs(2), ..Default::default() };
+    let (a, b) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let mut vm = FakeVm::with_files(&[("a.txt", b"before")]);
+    vm.lookup_delay = Duration::from_millis(1600);
+    std::thread::spawn(move || vm.serve(b));
+    let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gave_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let session = LateRestart { starts: starts.clone(), gave_up: gave_up.clone(), deadlines, refused: 1, calls };
+    let f = fs::FsvmFs::new(Client::new(StreamTransport(a), deadlines), ROOT_GUEST, false, false, 0, false, false, Box::new(session));
+    // The LOOKUP outlives its call's 1.2 s: 0.8 s of the request are left, less than a start needs.
+    let late = f.lookup(ctx(), 1, c"a.txt").map(|e| e.inode);
+    check(errno_of(&late) == Some(libc::EIO) && starts.load(SeqCst) == 0, &format!("late break: {late:?}, {} starts", starts.load(SeqCst)))?;
+    // The next request starts the VM, and the start fails: the one after tries again.
+    let refused = f.lookup(ctx(), 1, c"a.txt").map(|e| e.inode);
+    check(errno_of(&refused) == Some(libc::EIO) && starts.load(SeqCst) == 1, &format!("failed start: {refused:?}, {} starts", starts.load(SeqCst)))?;
+    let after = f.lookup(ctx(), 1, c"a.txt").map_err(|e| e.to_string())?;
+    check(after.attr.st_size == 5 && starts.load(SeqCst) == 2, &format!("{} starts, size {}", starts.load(SeqCst), after.attr.st_size))?;
+    check(!gave_up.load(SeqCst), "the volume was given up")
+}
+
+/// A file released and a node forgotten while a new VM is owed. Their CLOSE and FORGET would only find the broken
+/// session and end the volume: they wait for the new VM, which drops them as the old one's, and the volume serves on.
+fn cleanup_waits_for_the_owed_restart() -> Result<(), String> {
+    use fuse::filesystem::FileSystem;
+    use std::sync::atomic::Ordering::SeqCst;
+    let deadlines = Deadlines { meta: Duration::from_millis(1200), operation: Duration::from_secs(2), ..Default::default() };
+    let (a, b) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let mut vm = FakeVm::with_files(&[("a.txt", b"before"), ("b.txt", b"open")]);
+    vm.lookup_delay = Duration::from_millis(1600);
+    vm.slow_name = Some(b"a.txt".to_vec());
+    std::thread::spawn(move || vm.serve(b));
+    let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gave_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let session = LateRestart { starts: starts.clone(), gave_up: gave_up.clone(), deadlines, refused: 0, calls: calls.clone() };
+    let f = fs::FsvmFs::new(Client::new(StreamTransport(a), deadlines), ROOT_GUEST, false, false, 0, false, false, Box::new(session));
+    let ino = f.lookup(ctx(), 1, c"b.txt").map_err(|e| e.to_string())?.inode;
+    let h = f.open(ctx(), ino, 0).map_err(|e| e.to_string())?.0.unwrap();
+    // A late break: the new VM is owed to the next request.
+    let late = f.lookup(ctx(), 1, c"a.txt").map(|e| e.inode);
+    check(errno_of(&late) == Some(libc::EIO) && starts.load(SeqCst) == 0, &format!("late break: {late:?}, {} starts", starts.load(SeqCst)))?;
+    // The kernel's RELEASE and FORGET come before the next request, and the cleanup worker runs.
+    f.release(ctx(), ino, 0, h, false, false, None).map_err(|e| e.to_string())?;
+    f.forget(ctx(), ino, 1);
+    std::thread::sleep(Duration::from_millis(300));
+    check(!gave_up.load(SeqCst), "the release and forget during an owed restart gave the volume up")?;
+    let after = f.lookup(ctx(), 1, c"a.txt").map_err(|e| e.to_string())?;
+    check(after.attr.st_size == 5 && starts.load(SeqCst) == 1, &format!("{} starts, size {}", starts.load(SeqCst), after.attr.st_size))?;
+    // The worker runs on: a file of the new VM, opened and released, gets its CLOSE, while the old VM's CLOSE and
+    // FORGET, queued before it, are dropped without a call.
+    let own = f.open(ctx(), after.inode, 0).map_err(|e| e.to_string())?.0.unwrap();
+    f.release(ctx(), after.inode, 0, own, false, false, None).map_err(|e| e.to_string())?;
+    std::thread::sleep(Duration::from_millis(300));
+    check(calls.load(SeqCst) == 1, &format!("{} CLOSE or FORGET reached the new VM, only the CLOSE of its own file was expected", calls.load(SeqCst)))?;
+    check(f.lookup(ctx(), 1, c"a.txt").is_ok() && !gave_up.load(SeqCst), "the volume does not serve on")
+}
+
+/// A drive's partition (fsvmd drive.rs PartSession) whose new sessions all fail: giving up ends only this partition,
+/// never the process.
 struct GivesUp(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl fs::Session for GivesUp {
@@ -611,11 +808,20 @@ fn two_partitions(mnt: &std::path::Path) -> Result<(), String> {
             std::fs::write(dir.join("p.txt"), dir.as_os_str().as_encoded_bytes())
                 .map_err(|e| format!("a write before the break: {e}"))?;
         }
-        // The first partition's session ends (its server in the drive's VM is gone) and no new one comes.
+        // The first partition's session ends (its server in the drive's VM is gone) and no new one comes. A failed
+        // start leaves the next to the next request (fs.rs recover): the partition is given up only once the restart
+        // limit is reached, 3 starts within the window.
         let _ = serving[0].1.shutdown(std::net::Shutdown::Both);
-        let gone = std::fs::metadata(dirs[0].join("never-looked-up"));
-        check(gone.as_ref().err().and_then(|e| e.raw_os_error()) == Some(libc::EIO), &format!("the broken partition: {gone:?}"))?;
-        check(serving[0].2.load(std::sync::atomic::Ordering::SeqCst), "the broken partition did not give up")?;
+        let gave_up = || serving[0].2.load(std::sync::atomic::Ordering::SeqCst);
+        for n in 0..3 {
+            let gone = std::fs::metadata(dirs[0].join(format!("never-looked-up-{n}")));
+            check(gone.as_ref().err().and_then(|e| e.raw_os_error()) == Some(libc::EIO), &format!("the broken partition: {gone:?}"))?;
+            check(n > 0 || !gave_up(), "the broken partition gave up at its first failed start")?;
+            if gave_up() {
+                break;
+            }
+        }
+        check(gave_up(), "the broken partition did not give up")?;
         let again = std::fs::read(dirs[0].join("p.txt"));
         check(again.is_err(), "the partition that gave up still serves")?;
         // The second one is untouched: writable, and reads back what it wrote.

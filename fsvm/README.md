@@ -23,7 +23,10 @@ card -> vold (sets up a device-mapper range per partition, mounts FUSE)
   every orderly stop fsvmd has the VM write the volume back and unmount it, so an eject loses nothing.
 - `guest/`: the VM's `/init` (`fsvm_guest_init`, static), its partition table reader (`table.c`, host-tested by
   `fsvm_guest_table_test` on hostile tables) and its initramfs (`fsvm_guest_initrd`). `fsvm_guest_initrd_selftest`
-  is the same with a self test for the host harness, in no image.
+  is the same with a self test (`guest/selftest.c`), in no image. `guest/selftest_harness.py` boots it with the guest
+  kernel under the tree's QEMU (`prebuilts/android-emulator/trusty-x86_64/bin/qemu-system-aarch64`) on disks the VM
+  formats as FAT32 and exFAT. `hosttests.sh` (in a tree set up with lunch) builds and runs every host test and the
+  harness.
 - `fuzz/` and `fsvmctl/`: the fuzz targets with their corpora, and a test client for the VM.
 - `Android.bp`.
 
@@ -36,10 +39,16 @@ signing signs the kernel again with the key pvmfw trusts. vold's side is `fs/Fsv
   in Android's kernel on a build with `diamaneos.fs_in_vm`. No setting turns it off.
 - **Nothing unchecked:** names must pass `proto/src/names.rs`, sizes, times, counts and lengths are bounded, every
   call has a total deadline, and owner, group and mode come from vold, never from the card. A malformed reply ends
-  the session, and the volume then answers EIO until it is mounted again.
+  the session, and a new VM takes over, at most 3 within 10 minutes. After that the volume is not served until it is
+  mounted again.
 - **The VM keeps no state:** a fresh instance disk in memory each start.
 - **No partition table in Android's kernel:** the kernel reads none of an SD card or USB disk
   (`CONFIG_BLK_NO_EXTERNAL_PART_SCAN`). vold sets up a device-mapper range of exactly the partition the VM read and
   fsvmd checked, for each public partition, a format and adoptable storage.
+- **Only an SD card is formatted or repaired:** formatting, partitioning and a repair run only on an SD card in the
+  phone's slot. The kernel drops an SD card's disk when the card comes out, so a write meant for one card cannot reach
+  the next.
+- **A USB drive is never formatted or repaired:** a USB card reader may keep its disk for another card of the same
+  size. A sound USB drive is served, read and written. One that needs a repair stays read-only.
 - **A card the VM cannot open is not "corrupted":** vold reports it as `VOLUME_STATE_UNOPENABLE` and SystemUI shows a
   plain notice without a format offer.

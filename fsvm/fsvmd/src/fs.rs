@@ -17,7 +17,8 @@
 //! Android's own, and owner, group and mode come from vold's settings, never from the card.
 
 use fsvm_proto::client::{CallError, CallResult};
-use fsvm_proto::{Attr, CheckState, Client, Hello, Kind, StreamTransport, MAX_IO, MAX_LISTING_BYTES, MAX_OPEN_LISTING_BYTES};
+use fsvm_proto::{Attr, CheckState, Client, DirStream, Hello, Kind, StreamTransport, MAX_DIR_PAYLOAD, MAX_IO, MAX_LISTING_BYTES,
+    MAX_OPEN_LISTING_BYTES};
 use fuse::filesystem::{
     Context, DirEntry, DirectoryIterator, Entry, FileSystem, FsOptions, OpenOptions, SetattrValid, ZeroCopyReader,
     ZeroCopyWriter,
@@ -81,10 +82,29 @@ struct OpenFile {
 /// Most files open at once (the VM keeps 1024 handles, an open beyond them fails with EMFILE).
 const MAX_OPEN_FILES: usize = 8192;
 
+/// An open directory, read from the VM page by page as the kernel asks (readdir): no listing is ever cut short, and
+/// its memory is one page and the names it has seen (DirStream).
 struct Listing {
+    dir: u64,
+    stream: DirStream,
+    /// The page the kernel reads now: entries from index `base` of the listing on.
+    base: u64,
     entries: Vec<(CString, Kind, u64)>,
-    /// What fsvm_proto counted for it (MAX_LISTING_BYTES), held in the card's Listings until the listing goes.
-    _charge: Charge,
+    /// The page and the names seen, held in the card's Listings until the listing goes.
+    charge: Charge,
+}
+
+/// What a listing takes besides the names it has seen: one page.
+const LISTING_PAGE_COST: usize = 2 * MAX_DIR_PAYLOAD;
+
+impl Listing {
+    /// Back to the directory's start, with the listing memory of one page.
+    fn rewind(&mut self) {
+        self.stream = DirStream::default();
+        self.base = 0;
+        self.entries.clear();
+        self.charge.shrink(LISTING_PAGE_COST);
+    }
 }
 
 /// The memory all open directory listings of one card take together, at most MAX_OPEN_LISTING_BYTES. A drive's
@@ -118,10 +138,27 @@ struct Charge {
 }
 
 impl Charge {
-    fn keep(&mut self, bytes: usize) {
-        let bytes = bytes.min(self.bytes);
-        *self.listings.used.lock().unwrap_or_else(|p| p.into_inner()) -= self.bytes - bytes;
+    /// Takes the card's listing memory up to `bytes` in all, or false when that would pass MAX_LISTING_BYTES or the
+    /// card's MAX_OPEN_LISTING_BYTES.
+    fn grow(&mut self, bytes: usize) -> bool {
+        if bytes <= self.bytes {
+            return true;
+        }
+        let mut used = self.listings.used.lock().unwrap_or_else(|p| p.into_inner());
+        if bytes > MAX_LISTING_BYTES || *used + bytes - self.bytes > MAX_OPEN_LISTING_BYTES {
+            return false;
+        }
+        *used += bytes - self.bytes;
         self.bytes = bytes;
+        true
+    }
+
+    /// Gives the card's listing memory back down to `bytes`.
+    fn shrink(&mut self, bytes: usize) {
+        if bytes < self.bytes {
+            *self.listings.used.lock().unwrap_or_else(|p| p.into_inner()) -= self.bytes - bytes;
+            self.bytes = bytes;
+        }
     }
 }
 
@@ -145,6 +182,11 @@ const MAX_DEPTH: usize = 2048;
 pub trait Session: Send {
     /// Returns the new client and mount result before the request's absolute deadline.
     fn restart(&mut self, deadline: Instant) -> anyhow::Result<(Client<StreamTransport<UnixStream>>, Hello)>;
+    /// The least time left in a request that a restart is started in. A request with less leaves it to the next one
+    /// (State::recover), so that a slow card late in a request does not use up a start of the restart limit.
+    fn restart_needs(&self) -> Duration {
+        Duration::ZERO
+    }
     /// Stops the VM and waits up to `within` for its end.
     fn stop_vm(&mut self, within: Duration);
     /// No new session came up within the restart limit. A volume with a VM of its own ends fsvmd: its FUSE mount
@@ -192,6 +234,9 @@ struct State {
     op_deadline: Option<Instant>,
     /// A new VM came up during the request being served: at most one per request.
     recovered: bool,
+    /// The session broke and no new VM is up yet: too little of the request was left for its start, or the start
+    /// failed while the restart limit allows another. The next request starts it (begin).
+    restart_owed: Option<String>,
     /// Where notices to the kernel go (serve_fuse, notifier): what it cached of the nodes of a replaced VM.
     kernel: Option<mpsc::Sender<Vec<Notice>>>,
     /// Set once the filesystem was written back and unmounted in the VM before a stop: nothing is served after.
@@ -201,12 +246,23 @@ struct State {
     failed: bool,
     /// The volume is served read-only until the VM's check after the mount passes (Checker).
     check_pending: bool,
+    /// When the kernel was last asked to drop the nodes it holds unused (prune_nodes).
+    pruned_at: Option<Instant>,
+    /// The last inode the kernel was asked to drop: the next prune goes on after it.
+    pruned_to: u64,
     /// Wakes the Checker: a check is pending again (a new VM after a broken session), or the volume goes.
     wake: Arc<Condvar>,
 }
 
 /// Admission bounds include debt already transferred to remote cleanup.
 const MAX_CACHED_NODES: usize = 32768;
+/// From this many nodes on, the kernel is asked to drop the ones it holds unused (State::prune_nodes): it keeps a
+/// looked-up name until memory runs short, and only its FORGET frees a node here.
+const PRUNE_AT: usize = MAX_CACHED_NODES / 4 * 3;
+/// The kernel's forgets get this long after a prune before it is asked again.
+const PRUNE_EVERY: Duration = Duration::from_secs(1);
+/// Most nodes one prune asks the kernel to drop: their forgets stay well within one of the kernel's forget messages.
+const PRUNE_BATCH: usize = 4096;
 const CLEANUP_BATCH: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -260,6 +316,11 @@ impl CleanupQueue {
         self.wake.notify_one();
     }
 
+    /// The kernel's forgets not yet taken from the inbox.
+    fn forgets_queued(&self) -> usize {
+        self.inbox.lock().unwrap_or_else(|p| p.into_inner()).forgets.len()
+    }
+
     fn local_pending(&self) -> bool {
         let inbox = self.inbox.lock().unwrap_or_else(|p| p.into_inner());
         !inbox.releases.is_empty() || !inbox.releasedirs.is_empty() || !inbox.forgets.is_empty()
@@ -305,6 +366,21 @@ fn cleanup_worker(state: std::sync::Weak<Mutex<State>>, queue: Arc<CleanupQueue>
         if queue.aborted.load(Ordering::SeqCst) {
             state.end_cleanup_session(&queue);
             return;
+        }
+        // A new VM is owed (State::recover, State::broken): the broken one's handles and nodes went with it. Their CLOSE
+        // and FORGET wait for the next request's VM, which drops them as the old generation's. A call now would only
+        // find the session broken and end the volume.
+        if state.restart_owed.is_some() {
+            queue.cleanup_turn.store(false, Ordering::SeqCst);
+            let local = queue.local_pending();
+            drop(state);
+            if local {
+                queue.kick();
+                std::thread::sleep(Duration::from_millis(1));
+            } else if stopped {
+                return;
+            }
+            continue;
         }
         // A retry stays separate so one refusing node cannot obstruct fresh CLOSE or FORGET work.
         let mut retry_delay = None;
@@ -354,6 +430,13 @@ fn cleanup_worker(state: std::sync::Weak<Mutex<State>>, queue: Arc<CleanupQueue>
                             .unwrap_or(Duration::from_millis(50));
                         let delay = (old * 2).min(Duration::from_secs(30));
                         state.retry_forgets.push_back((remote, Instant::now() + delay, delay));
+                    }
+                    // The VM answered, so it holds no such handle: an honest VM answers a CLOSE with an error only
+                    // when the handle is gone (EBADF, Client::close_handle) or no volume is mounted, and then it holds
+                    // none (guest handle_close_all).
+                    Err(CallError::Errno(e)) => {
+                        warn!("a CLOSE answered errno {e}, taken as closed");
+                        state.remote_cleanup.pop_front();
                     }
                     Err(e) => {
                         warn!("remote cleanup was not confirmed: {e:?}");
@@ -457,6 +540,9 @@ impl FsvmFs {
             closed: false,
             failed: false,
             check_pending,
+            pruned_at: None,
+            pruned_to: 0,
+            restart_owed: None,
             wake: Arc::new(Condvar::new()),
         }));
         let weak = Arc::downgrade(&state);
@@ -628,20 +714,25 @@ impl Drop for Op<'_> {
     }
 }
 
-/// What the kernel is told to forget of a replaced VM's nodes (FUSE_NOTIFY_INVAL_ENTRY, FUSE_NOTIFY_INVAL_INODE).
+/// What the kernel is told to forget of a replaced VM's nodes (FUSE_NOTIFY_INVAL_ENTRY, FUSE_NOTIFY_INVAL_INODE), or
+/// asked to drop when the node table fills (FUSE_NOTIFY_PRUNE).
 pub enum Notice {
     /// A name in a directory: the kernel looks it up again.
     Entry(u64, Vec<u8>),
     /// A node's attributes and cached data: the kernel asks for them again.
     Inode(u64),
+    /// Nodes the kernel drops if nothing uses them, with a FORGET for each.
+    Prune(Vec<u64>),
 }
 
 const FUSE_NOTIFY_INVAL_INODE: i32 = 2;
 const FUSE_NOTIFY_INVAL_ENTRY: i32 = 3;
+const FUSE_NOTIFY_PRUNE: i32 = 9;
 
 /// One notice as the kernel reads it from /dev/fuse: struct fuse_out_header (unique 0, the notice's code in `error`)
-/// and struct fuse_notify_inval_inode_out, or struct fuse_notify_inval_entry_out with the name and its NUL.
-fn notice_bytes(n: &Notice) -> Vec<u8> {
+/// and struct fuse_notify_inval_inode_out, struct fuse_notify_inval_entry_out with the name and its NUL, or struct
+/// fuse_notify_prune_out with the node ids.
+pub fn notice_bytes(n: &Notice) -> Vec<u8> {
     let (code, body) = match n {
         Notice::Inode(ino) => {
             let mut b = ino.to_le_bytes().to_vec();
@@ -658,6 +749,14 @@ fn notice_bytes(n: &Notice) -> Vec<u8> {
             b.push(0);
             (FUSE_NOTIFY_INVAL_ENTRY, b)
         }
+        Notice::Prune(inos) => {
+            let mut b = (inos.len() as u32).to_le_bytes().to_vec();
+            b.extend_from_slice(&[0; 12]);
+            for ino in inos {
+                b.extend_from_slice(&ino.to_le_bytes());
+            }
+            (FUSE_NOTIFY_PRUNE, b)
+        }
     };
     let mut m = Vec::with_capacity(16 + body.len());
     m.extend_from_slice(&((16 + body.len()) as u32).to_le_bytes());
@@ -673,25 +772,111 @@ fn notifier(mut dev: std::fs::File, notices: mpsc::Receiver<Vec<Notice>>) {
     for batch in notices {
         for n in &batch {
             // ENOENT: the kernel holds nothing of that node any more.
-            let _ = dev.write(&notice_bytes(n));
+            if let Err(e) = dev.write(&notice_bytes(n)) {
+                if e.raw_os_error() != Some(libc::ENOENT) {
+                    warn!("notice to the kernel refused: {e}");
+                }
+            }
         }
     }
 }
 
 impl State {
+    /// Cleanup a request yields to first. Remote debt waits while a new VM is owed (cleanup_worker).
     fn cleanup_pending(&self) -> bool {
-        !self.remote_cleanup.is_empty() || self.cleanup.local_pending()
+        (!self.remote_cleanup.is_empty() && self.restart_owed.is_none()) || self.cleanup.local_pending()
     }
 
-    fn node_capacity(&self) -> io::Result<()> {
+    fn node_capacity(&mut self) -> io::Result<()> {
         let pending = self.remote_cleanup.iter().filter(|r| matches!(r, RemoteCleanup::Forget { .. })).count()
             + self.retry_forgets.len();
-        if self.nodes.len() + pending >= MAX_CACHED_NODES { Err(err(libc::EAGAIN)) } else { Ok(()) }
+        let used = self.nodes.len() + pending;
+        if used >= PRUNE_AT {
+            self.prune_nodes(pending);
+        }
+        if used >= MAX_CACHED_NODES { Err(err(libc::EAGAIN)) } else { Ok(()) }
+    }
+
+    /// Asks the kernel to drop PRUNE_BATCH nodes that no other node sits below (a folder with names below it is in
+    /// use by them), in inode order from where the last prune stopped and round again from the oldest: names the
+    /// kernel keeps are not asked for again and again. It drops only what nothing uses (no open file, no working
+    /// directory) and forgets each, which frees it here: a scan of a card with more files than MAX_CACHED_NODES goes
+    /// on. What is in use stays, and at the cap a new name still gets EAGAIN. While the forgets of about half a
+    /// prune are still on their way (`pending` for the VM, and the kernel's in the inbox), they free what the table
+    /// needs: asking again would drop more.
+    fn prune_nodes(&mut self, pending: usize) {
+        let now = Instant::now();
+        if self.pruned_at.is_some_and(|t| now.duration_since(t) < PRUNE_EVERY) {
+            return;
+        }
+        if pending + self.cleanup.forgets_queued() >= PRUNE_BATCH / 2 {
+            return;
+        }
+        let Some(kernel) = &self.kernel else { return };
+        let parents: HashSet<u64> = self.nodes.values().map(|n| n.parent).collect();
+        let mut leaves: Vec<u64> = self.nodes.keys().copied().filter(|ino| *ino != ROOT && !parents.contains(ino)).collect();
+        leaves.sort_unstable();
+        let after = leaves.partition_point(|&ino| ino <= self.pruned_to);
+        leaves.rotate_left(after);
+        leaves.truncate(PRUNE_BATCH);
+        let Some(&last) = leaves.last() else { return };
+        info!("{} nodes held, asking the kernel to drop {} it may not use", self.nodes.len(), leaves.len());
+        let _ = kernel.send(vec![Notice::Prune(leaves)]);
+        self.pruned_to = last;
+        self.pruned_at = Some(now);
     }
 
     fn file_capacity(&self) -> io::Result<()> {
         let pending = self.remote_cleanup.iter().filter(|r| matches!(r, RemoteCleanup::Close { .. })).count();
         if self.files.len() + pending >= MAX_OPEN_FILES { Err(err(libc::EMFILE)) } else { Ok(()) }
+    }
+
+    /// Reads pages of the directory until the listing's page holds entry `offset`, or the directory ended. An offset
+    /// before the page (rewinddir, seekdir back) reads the directory again from its start: the entries keep their
+    /// places while it is unchanged. A page that cannot be read fails this request (EIO, or ENOMEM past the listing
+    /// memory) and the listing stays where it was, nothing is ever shown as the end of the directory but its end.
+    /// A cookie is a position in the card's directory, which holds while names come and go and from one mount to the
+    /// next: a listing goes on where it stopped when names before it are deleted, and in a new VM after a broken
+    /// session. A name the listing showed already is not shown again (DirStream).
+    fn read_listing(&mut self, l: &mut Listing, offset: u64) -> io::Result<()> {
+        if offset < l.base {
+            l.rewind();
+        }
+        while offset >= l.base + l.entries.len() as u64 {
+            let Some(cookie) = l.stream.next else { return Ok(()) };
+            let page = self.call(l.dir, |c, g| c.read_dir_page(g, cookie))?;
+            let cleaned = (l.stream.dropped, l.stream.duplicates);
+            let taken = l.stream.take(page);
+            if !l.charge.grow(LISTING_PAGE_COST + l.stream.bytes()) {
+                warn!("a listing of {} names passes the listing memory, refused", l.stream.bytes() / fsvm_proto::DIR_SEEN_COST);
+                // From the start again if asked again: the same answer, never a shorter listing.
+                l.rewind();
+                return Err(err(libc::ENOMEM));
+            }
+            if (l.stream.dropped, l.stream.duplicates) != cleaned {
+                warn!("directory listing cleaned: {} refused, {} duplicates", l.stream.dropped, l.stream.duplicates);
+            }
+            l.base += l.entries.len() as u64;
+            l.entries = taken.into_iter().filter_map(|(name, a)| self.listed(l.dir, name, &a)).collect();
+        }
+        Ok(())
+    }
+
+    /// One listed entry: its name for the kernel and the inode Android knows for it, if any.
+    fn listed(&self, dir: u64, name: String, a: &Attr) -> Option<(CString, Kind, u64)> {
+        // Names passed fsvm_proto's rules, so they hold no NUL.
+        let c = CString::new(name).ok()?;
+        // An inode Android knows only for this very name and kind in this directory: the VM's id of another node must
+        // not lend this entry that node's inode number.
+        let this = |i: &u64| self.nodes.get(i).is_some_and(|n| n.parent == dir && n.name == c.as_bytes() && n.kind == a.kind);
+        let known = self
+            .by_guest
+            .get(&a.node)
+            .copied()
+            .filter(this)
+            .or_else(|| self.by_name.get(&(dir, c.as_bytes().to_vec())).copied().filter(this))
+            .unwrap_or(UNKNOWN_INO);
+        Some((c, a.kind, known))
     }
 
     /// Local retirement is bounded and never performs protocol I/O.
@@ -750,6 +935,9 @@ impl State {
         self.op_deadline = Some(end);
         self.client.op_deadline = Some(end);
         self.recovered = false;
+        if let Some(why) = self.restart_owed.take() {
+            self.recover(&why);
+        }
     }
 
     fn node(&self, ino: u64) -> io::Result<&Node> {
@@ -822,8 +1010,10 @@ impl State {
         Ok(a.node)
     }
 
-    /// Starts a new VM after the session broke, within the restart limit. Past it fsvmd exits: the FUSE mount ends,
-    /// and vold, which watches this process, reports the card as not opened.
+    /// Starts a new VM after the session broke, within the restart limit. A request with less than the session's
+    /// restart_needs left leaves the start to the next request, and a start that failed (no room yet, a VM that did not answer) is tried
+    /// again by the next request while the limit allows. Past the limit fsvmd gives up: the FUSE mount ends, and vold,
+    /// which watches this process, reports the card as not opened.
     fn recover(&mut self, why: &str) {
         let now = Instant::now();
         self.restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
@@ -835,9 +1025,7 @@ impl State {
             self.give_up();
             return;
         }
-        self.restarts.push(now);
         self.recovered = true;
-        warn!("filesystem VM session broken ({why}), starting a new VM");
         // Whatever the old VM acknowledged since it served may not be on the card: the stop says so (lost_changes).
         if self.changed {
             warn!("the replaced VM may have changed the volume: its eject will say not all changes reached the card");
@@ -845,9 +1033,18 @@ impl State {
         }
         self.changed = false;
         let deadline = self.op_deadline.unwrap_or(now + self.client.deadlines.operation);
+        let left = deadline.saturating_duration_since(now);
+        if left < self.session.restart_needs() {
+            warn!("filesystem VM session broken ({why}), {left:?} left of this request: the next one starts a new VM");
+            self.restart_owed = Some(why.to_string());
+            return;
+        }
+        self.restarts.push(now);
+        warn!("filesystem VM session broken ({why}), starting a new VM");
         match self.session.restart(deadline) {
             Ok((mut client, hello)) => {
                 let root = hello.root;
+                self.restart_owed = None;
                 self.generation += 1;
                 client.op_deadline = self.op_deadline;
                 self.client = client;
@@ -870,6 +1067,10 @@ impl State {
                 self.by_guest.insert(root, ROOT);
                 self.tell_kernel();
             }
+            Err(e) if self.restarts.len() < MAX_RESTARTS => {
+                warn!("no new filesystem VM ({e:?}): the next request tries again");
+                self.restart_owed = Some(why.to_string());
+            }
             Err(e) => {
                 error!("no new filesystem VM: {e:?}");
                 self.give_up();
@@ -890,11 +1091,15 @@ impl State {
         let _ = kernel.send(batch);
     }
 
-    /// A request found the session broken: a new VM, unless one came up during this request already (then the next
-    /// request brings one up). A request waits for at most one VM's start.
+    /// A request found the session broken: a new VM, unless one came up during this request already. Then the next
+    /// request brings one up, and until then the cleanup worker leaves the broken one alone (cleanup_worker). A request
+    /// waits for at most one VM's start.
     fn broken(&mut self, why: &str) {
         if !self.recovered {
             self.recover(why);
+        } else if !self.failed && self.restart_owed.is_none() {
+            warn!("filesystem VM session broken again ({why}): the next request starts a new VM");
+            self.restart_owed = Some(why.to_string());
         }
     }
 
@@ -1439,6 +1644,12 @@ impl FileSystem for FsvmFs {
         Ok(FsOptions::empty())
     }
 
+    /// READDIRPLUS, which crosvm's server turns on by default, looks up every listed name: a call to the VM and a node
+    /// each, and a listing that fails once the node table is full. The kernel looks up only the names it uses.
+    fn refused_options(&self) -> FsOptions {
+        FsOptions::DO_READDIRPLUS | FsOptions::READDIRPLUS_AUTO
+    }
+
     /// The max_write crosvm's INIT reply gives the kernel. It must equal the buffer the FUSE loop reads /dev/fuse
     /// with (serve_fuse): the kernel refuses every read smaller than its header room plus max_write with EINVAL
     /// (fs/fuse/dev.c, fuse_dev_do_read). crosvm's default of 1 MiB ended each card's FUSE loop right after INIT.
@@ -1741,48 +1952,27 @@ impl FileSystem for FsvmFs {
         if s.listings.len() >= MAX_LISTINGS {
             return Err(err(libc::EMFILE));
         }
-        // The most a listing may take is held while it is read, then what it took: the card's listings together,
-        // the one being read included, never pass MAX_OPEN_LISTING_BYTES.
-        let Some(mut charge) = s.card_listings.take(MAX_LISTING_BYTES) else {
+        // A page at a time, and the names seen: the card's listings together never pass MAX_OPEN_LISTING_BYTES.
+        let Some(charge) = s.card_listings.take(LISTING_PAGE_COST) else {
             let used = s.card_listings.used();
             warn!("open directory listings of the card take {used} bytes of {MAX_OPEN_LISTING_BYTES}, refusing one more");
             return Err(err(libc::ENOMEM));
         };
-        let listing = s.call(ino, |c, g| c.list(g))?;
-        charge.keep(listing.bytes);
-        if listing.dropped > 0 || listing.duplicates > 0 || listing.truncated {
-            warn!(
-                "directory listing cleaned: {} refused, {} duplicates, truncated {}",
-                listing.dropped, listing.duplicates, listing.truncated
-            );
-        }
-        let mut entries = Vec::with_capacity(listing.entries.len());
-        for (name, a) in listing.entries {
-            // Names passed fsvm_proto's rules, so they hold no NUL.
-            let Ok(c) = CString::new(name) else { continue };
-            // An inode Android knows only for this very name and kind in this directory: the VM's id of another
-            // node must not lend this entry that node's inode number.
-            let this = |i: &u64| s.nodes.get(i).is_some_and(|n| n.parent == ino && n.name == c.as_bytes() && n.kind == a.kind);
-            let known = s
-                .by_guest
-                .get(&a.node)
-                .copied()
-                .filter(this)
-                .or_else(|| s.by_name.get(&(ino, c.as_bytes().to_vec())).copied().filter(this))
-                .unwrap_or(UNKNOWN_INO);
-            entries.push((c, a.kind, known));
-        }
         let h = s.next_handle;
         s.next_handle += 1;
-        s.listings.insert(h, Listing { entries, _charge: charge });
+        s.listings.insert(h, Listing { dir: ino, stream: DirStream::default(), base: 0, entries: Vec::new(), charge });
         s.cleanup.inbox.lock().unwrap_or_else(|p| p.into_inner()).directories.insert(h);
         Ok((Some(h), OpenOptions::empty()))
     }
 
     fn readdir(&self, _ctx: Context, _ino: u64, h: u64, size: u32, offset: u64) -> io::Result<DirIter> {
-        let s = self.op()?;
+        let mut s = self.op()?;
+        let mut l = s.listings.remove(&h).ok_or_else(|| err(libc::EBADF))?;
+        let read = s.read_listing(&mut l, offset);
+        s.listings.insert(h, l);
         let l = s.listings.get(&h).ok_or_else(|| err(libc::EBADF))?;
-        let start = (offset as usize).min(l.entries.len());
+        read?;
+        let start = (offset.saturating_sub(l.base) as usize).min(l.entries.len());
         let mut end = start;
         let mut estimate = 0usize;
         while end < l.entries.len() && estimate < size as usize {

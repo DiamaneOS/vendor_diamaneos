@@ -21,6 +21,9 @@ pub(crate) struct FakeVm {
     pub(crate) switch_errno: Option<i32>,
     /// How long each LOOKUP takes (a slow card).
     pub(crate) lookup_delay: Duration,
+    /// Only LOOKUPs of this name take lookup_delay.
+    pub(crate) slow_name: Option<Vec<u8>>,
+    pub(crate) lookup_counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     /// Handles the VM keeps (guest/fsvm_guest.c MAX_HANDLES): OPEN answers EMFILE beyond.
     pub(crate) max_handles: usize,
     /// Not honest: GETATTR through a handle answers a directory.
@@ -69,7 +72,7 @@ impl FakeVm {
     pub(crate) fn new() -> Self {
         let mut nodes = HashMap::new();
         nodes.insert(ROOT_GUEST, FakeNode { kind: Kind::Dir, parent: ROOT_GUEST, name: Vec::new(), data: Vec::new() });
-        FakeVm { nodes, handles: HashMap::new(), next: 100, check: None, check_errors: false, switch_errno: None, lookup_delay: Duration::ZERO, max_handles: 1024, handle_attr_dir: false, wrong_attr_op: None, lose_op: None, mtime_counter: None, live_handles: None, forget_counter: None, close_counter: None, switch_gate: None, close_never_reply: false, forget_errno: None, first_forget_delay: None, close_delay: Duration::ZERO }
+        FakeVm { nodes, handles: HashMap::new(), next: 100, check: None, check_errors: false, switch_errno: None, lookup_delay: Duration::ZERO, slow_name: None, lookup_counter: None, max_handles: 1024, handle_attr_dir: false, wrong_attr_op: None, lose_op: None, mtime_counter: None, live_handles: None, forget_counter: None, close_counter: None, switch_gate: None, close_never_reply: false, forget_errno: None, first_forget_delay: None, close_delay: Duration::ZERO }
     }
 
     /// A VM whose volume holds `files` (paths below the root, directories made on the way) with their data.
@@ -188,17 +191,25 @@ impl FakeVm {
             // GETATTR, LOOKUP
             3 => exists(self, node).map(|_| self.attr(node)),
             2 => {
-                std::thread::sleep(self.lookup_delay);
+                if let Some(n) = &self.lookup_counter { n.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+                if self.slow_name.as_deref().is_none_or(|n| n == name) {
+                    std::thread::sleep(self.lookup_delay);
+                }
                 self.child(node, name).map(|id| self.attr(id)).ok_or(libc::ENOENT)
             }
-            // READDIR: pages of whole entries within the protocol's limits, the cookie the index of the next entry.
+            // READDIR: pages of whole entries within the protocol's limits. The cookie is a position, as the guest's
+            // (telldir): the id of the first entry not sent yet, which holds while names before it go.
             4 => {
                 exists(self, node)?;
-                let mut ids: Vec<u64> =
-                    self.nodes.iter().filter(|(&id, n)| n.parent == node && id != ROOT_GUEST).map(|(&id, _)| id).collect();
+                let mut ids: Vec<u64> = self
+                    .nodes
+                    .iter()
+                    .filter(|(&id, n)| n.parent == node && id != ROOT_GUEST && id >= arg)
+                    .map(|(&id, _)| id)
+                    .collect();
                 ids.sort_unstable();
                 let mut entries: Vec<(&[u8], Attr)> = Vec::new();
-                let (mut at, mut bytes) = (arg as usize, fsvm_proto::DIR_PAGE_HEADER);
+                let (mut at, mut bytes) = (0usize, fsvm_proto::DIR_PAGE_HEADER);
                 while at < ids.len() && entries.len() < fsvm_proto::MAX_DIR_ENTRIES_PER_PAGE as usize {
                     let n = &self.nodes[&ids[at]];
                     let size = fsvm_proto::ATTR_SIZE + 2 + n.name.len();
@@ -206,11 +217,12 @@ impl FakeVm {
                         break;
                     }
                     bytes += size;
-                    let a = Attr { node: ids[at], kind: n.kind, size: n.data.len() as u64, mtime_s: 0, mtime_ns: 0 };
+                    // As the guest lists: the kind only, size and time are LOOKUP's.
+                    let a = Attr { node: ids[at], kind: n.kind, size: 0, mtime_s: 0, mtime_ns: 0 };
                     entries.push((&n.name[..], a));
                     at += 1;
                 }
-                Ok(encode_dir_page(if at < ids.len() { at as u64 } else { 0 }, &entries))
+                Ok(encode_dir_page(if at < ids.len() { ids[at] } else { 0 }, &entries))
             }
             // READ
             5 => {

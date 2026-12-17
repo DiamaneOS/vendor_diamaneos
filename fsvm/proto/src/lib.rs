@@ -47,8 +47,9 @@ pub const REQ_MAGIC: u32 = u32::from_le_bytes(*b"FMV2");
 pub const RSP_MAGIC: u32 = u32::from_le_bytes(*b"FMR2");
 /// 4: UNMOUNT, DIRTY, the data-only FSYNC flag and the dirty flag in HELLO. 5: OPEN and CLOSE, and file handles in
 /// READ, WRITE and FSYNC. 6: the check after the mount (MOUNT flags bit 1, CHECK, HELLO's check flag). 7: DISK first
-/// on every connection, one server per disk, so that one VM serves every public partition of a drive.
-pub const VERSION: u32 = 7;
+/// on every connection, one server per disk, so that one VM serves every public partition of a drive. 8: the FAT
+/// time offset in MOUNT's argument, READDIR entries with their kind only.
+pub const VERSION: u32 = 8;
 pub const PORT: u32 = 5690;
 
 pub const REQ_HEADER: usize = 48;
@@ -65,16 +66,13 @@ pub const MAX_IO: u32 = 128 * 1024;
 pub const MAX_DIR_PAYLOAD: usize = 64 * 1024;
 /// Most entries in one READDIR reply.
 pub const MAX_DIR_ENTRIES_PER_PAGE: u32 = 512;
-/// Most entries kept for one directory. A crafted card can claim far more. Entries beyond this are not shown.
-pub const MAX_DIR_ENTRIES: usize = 65536;
-/// Most READDIR pages for one directory listing.
-pub const MAX_DIR_PAGES: usize = 1024;
-/// Memory one listing may take (names plus a fixed charge per entry), and all open listings of a volume together.
-/// Entries beyond are not shown.
-pub const MAX_LISTING_BYTES: usize = 4 << 20;
-pub const MAX_OPEN_LISTING_BYTES: usize = 16 << 20;
-/// What one listed entry costs besides its name.
-pub const LISTING_ENTRY_COST: usize = 64;
+/// Memory the names one listing has seen may take (DIR_SEEN_COST each: a million names, more than a FAT32 directory
+/// holds), and all open listings of a volume together. A listing that needs more fails (ENOMEM), it is never shown
+/// shorter than the directory.
+pub const MAX_LISTING_BYTES: usize = 16 << 20;
+pub const MAX_OPEN_LISTING_BYTES: usize = 32 << 20;
+/// What one name a listing has seen costs: its hash in the set that drops repeats (DirStream).
+pub const DIR_SEEN_COST: usize = 16;
 
 /// Largest file size accepted from the VM (16 TiB, beyond any exFAT card sold today).
 pub const MAX_FILE_SIZE: u64 = 1 << 44;
@@ -185,9 +183,13 @@ pub mod errno {
     }
 
     /// The errno Android gets for an answer to `op`: the pass-through set, and EMFILE for OPEN. ETIMEDOUT stays for
-    /// CHECK, whose answer only fsvmd reads: the repair in the switch ran out of time.
+    /// CHECK and EBADF for CLOSE, whose answers only fsvmd reads: the repair in the switch ran out of time, or the VM
+    /// holds no such handle any more (Client::close_handle).
     pub fn for_op(op: super::Op, e: i32) -> i32 {
-        if (e == EMFILE && op == super::Op::Open) || (e == ETIMEDOUT && op == super::Op::Check) {
+        if (e == EMFILE && op == super::Op::Open)
+            || (e == ETIMEDOUT && op == super::Op::Check)
+            || (e == EBADF && op == super::Op::Close)
+        {
             e
         } else {
             pass_through(e)
@@ -407,9 +409,11 @@ pub fn decode_statfs(b: &[u8]) -> Result<Statfs, ProtoError> {
     Ok(Statfs { blocks, bfree, bavail, bsize, namemax: 255 })
 }
 
-/// One READDIR page as decoded: entries that passed every check, and how many were dropped.
+/// One READDIR page as decoded: entries that passed every check, and how many were dropped. An entry's attributes
+/// carry its node id and kind only, its size and time are 0 (LOOKUP has them).
 #[derive(Debug, Default)]
 pub struct DirPage {
+    /// Where the next page starts, the VM's position in the directory (0: the directory ended).
     pub next_cookie: u64,
     pub entries: Vec<(String, Attr)>,
     pub dropped: u32,
@@ -465,37 +469,47 @@ pub fn encode_dir_page(next_cookie: u64, entries: &[(&[u8], Attr)]) -> Vec<u8> {
     b
 }
 
-/// A whole directory listing after deduplication.
-#[derive(Debug, Default)]
-pub struct Listing {
-    pub entries: Vec<(String, Attr)>,
-    /// Memory the entries take, as MAX_LISTING_BYTES counts it.
-    pub bytes: usize,
+/// A directory read page by page as Android asks for it (Client::read_dir_page). A name that repeats an earlier one
+/// of the listing, exactly or without case, is dropped: the set of names seen holds a hash of each, keyed per listing
+/// so that a VM cannot pick names that collide.
+#[derive(Debug)]
+pub struct DirStream {
+    /// The cookie of the next page: 0 at the start, None once the VM said the directory ended.
+    pub next: Option<u64>,
+    seen: std::collections::HashSet<u64>,
+    keys: std::collections::hash_map::RandomState,
     /// Entries refused for their name or attributes.
     pub dropped: u32,
     /// Entries that repeat an earlier name, exactly or without case.
     pub duplicates: u32,
-    /// True when the directory had more entries than are shown.
-    pub truncated: bool,
 }
 
-impl Listing {
-    /// Adds a page, dropping duplicates. Returns false once the listing is full.
-    pub fn add_page(&mut self, page: DirPage, seen: &mut std::collections::HashSet<String>) -> bool {
+impl Default for DirStream {
+    fn default() -> Self {
+        DirStream { next: Some(0), seen: Default::default(), keys: Default::default(), dropped: 0, duplicates: 0 }
+    }
+}
+
+impl DirStream {
+    /// Takes the page read at `next`: its entries not seen before, in order. The next page is at the page's cookie.
+    pub fn take(&mut self, page: DirPage) -> Vec<(String, Attr)> {
+        use std::hash::BuildHasher;
+        self.next = (page.next_cookie != 0).then_some(page.next_cookie);
         self.dropped += page.dropped;
+        let mut out = Vec::with_capacity(page.entries.len());
         for (name, attr) in page.entries {
-            if self.entries.len() >= MAX_DIR_ENTRIES || self.bytes + name.len() + LISTING_ENTRY_COST > MAX_LISTING_BYTES {
-                self.truncated = true;
-                return false;
-            }
-            if !seen.insert(names::collision_key(&name)) {
+            if self.seen.insert(self.keys.hash_one(names::collision_key(&name))) {
+                out.push((name, attr));
+            } else {
                 self.duplicates += 1;
-                continue;
             }
-            self.bytes += name.len() + LISTING_ENTRY_COST;
-            self.entries.push((name, attr));
         }
-        true
+        out
+    }
+
+    /// Memory the names seen take, as MAX_LISTING_BYTES counts it.
+    pub fn bytes(&self) -> usize {
+        self.seen.len() * DIR_SEEN_COST
     }
 }
 
@@ -579,15 +593,16 @@ mod tests {
     }
 
     #[test]
-    fn listing_drops_duplicates_and_case_collisions() {
+    fn listing_drops_duplicates_and_case_collisions_across_pages() {
         let a = attr(5, Kind::File, 1);
-        let mut l = Listing::default();
-        let mut seen = std::collections::HashSet::new();
-        let p = decode_dir_page(&encode_dir_page(0, &[(b"IMG.jpg", a), (b"img.JPG", a), (b"IMG.jpg", a), (b"other", a)])).unwrap();
-        assert!(l.add_page(p, &mut seen));
-        assert_eq!(l.entries.len(), 2);
-        assert_eq!(l.duplicates, 2);
-        assert_eq!(l.entries[0].0, "IMG.jpg");
+        let mut l = DirStream::default();
+        let p = decode_dir_page(&encode_dir_page(9, &[(b"IMG.jpg", a), (b"img.JPG", a), (b"IMG.jpg", a), (b"other", a)])).unwrap();
+        let first = l.take(p);
+        assert_eq!(first.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["IMG.jpg", "other"]);
+        assert_eq!((l.duplicates, l.next, l.bytes()), (2, Some(9), 2 * DIR_SEEN_COST));
+        let p = decode_dir_page(&encode_dir_page(0, &[(b"OTHER", a), (b"last", a)])).unwrap();
+        assert_eq!(l.take(p).iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["last"]);
+        assert_eq!((l.duplicates, l.next), (3, None));
     }
 
     #[test]

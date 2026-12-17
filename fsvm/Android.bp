@@ -204,8 +204,8 @@ cc_binary {
     defaults: ["fsvm_guest_init_defaults"],
 }
 
-// The same /init with the self test the host harness drives (scripts/p2-harness.py, `fsvm.selftest=` on the
-// kernel command line). Only in fsvm_guest_initrd_selftest, which no image ships.
+// The same /init with the self test (guest/selftest.c) the host harness drives (guest/selftest_harness.py,
+// `fsvm.selftest=` on the kernel command line). Only in fsvm_guest_initrd_selftest, which no image ships.
 cc_binary {
     name: "fsvm_guest_init_selftest",
     defaults: ["fsvm_guest_init_defaults"],
@@ -465,6 +465,18 @@ filegroup {
     visibility: ["//vendor/diamaneos/fsvm/fuzz"],
 }
 
+
+// Real guest READDIR on a host folder: every name once, also when each is deleted while the folder is listed.
+cc_test_host {
+    name: "fsvm_guest_readdir_test",
+    srcs: [
+        "guest/readdir_test.c",
+        "guest/disks.c",
+        "guest/table.c",
+    ],
+    cflags: ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"],
+    test_suites: ["general-tests"],
+}
 
 // Real guest dispatch through an unlinked file's descriptor, including read-only refusals.
 cc_test_host {
