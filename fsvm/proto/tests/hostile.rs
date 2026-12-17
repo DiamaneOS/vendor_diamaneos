@@ -637,3 +637,16 @@ fn emfile_mapping_covers_every_operation() {
         assert_eq!(errno::for_op(op, errno::EMFILE), want, "{op:?}");
     }
 }
+
+/// ETIMEDOUT stays for CHECK only (fsvmd reads it there), every other operation answers EIO.
+#[test]
+fn etimedout_only_for_check() {
+    use fsvm_proto::Op;
+    for op in [Op::Hello, Op::Lookup, Op::Getattr, Op::Readdir, Op::Read, Op::Write,
+        Op::Create, Op::Mkdir, Op::Unlink, Op::Rmdir, Op::Rename, Op::Truncate, Op::SetMtime,
+        Op::Statfs, Op::Fsync, Op::Forget, Op::Layout, Op::Mount, Op::Unmount, Op::Dirty,
+        Op::Open, Op::Close, Op::Check, Op::Disk, Op::Format] {
+        let want = if op == Op::Check { errno::ETIMEDOUT } else { errno::EIO };
+        assert_eq!(errno::for_op(op, errno::ETIMEDOUT), want, "{op:?}");
+    }
+}

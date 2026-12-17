@@ -252,6 +252,14 @@ fn mounted(mnt: &std::path::Path) -> Result<(), String> {
     println!("fsvmd_fuse_test: a dirty volume: read-only while checked, writable after the switch, vold told W");
     checked(mnt, &target, true)?;
     println!("fsvmd_fuse_test: the switch's answer lost: the new VM's clean mount makes the volume writable, vold told W");
+    switch_failed(mnt, &target, true, libc::ETIMEDOUT, b'E')?;
+    println!("fsvmd_fuse_test: a repair in the VM out of time: the volume stays read-only, vold told E to repair it");
+    switch_failed(mnt, &target, true, libc::EIO, b'F')?;
+    println!("fsvmd_fuse_test: a repair in the VM that fails: the volume stays read-only, vold told F");
+    switch_failed(mnt, &target, false, libc::EBUSY, b'F')?;
+    println!("fsvmd_fuse_test: a passed check whose switch fails: the volume stays read-only, vold told F");
+    switch_failed(mnt, &target, false, libc::ETIMEDOUT, b'F')?;
+    println!("fsvmd_fuse_test: a passed check whose switch runs out of time: the volume stays read-only, vold told F");
     two_partitions(mnt)?;
     println!("fsvmd_fuse_test: two partitions of a drive: one gives up alone, the other serves on and stops clean");
     reconnect(mnt, &target, true)?;
@@ -742,6 +750,46 @@ fn checked(mnt: &std::path::Path, target: &CString, lose_switch: bool) -> Result
     let expected = if lose_switch { fs::Closed::NotWrittenBack } else { fs::Closed::Clean };
     check(closer.close(Duration::from_secs(1), Duration::from_secs(5)) == expected, "orderly stop")?;
     // Nothing more for vold, and the Checker went with the volume.
+    check(told_rx.recv_timeout(Duration::from_millis(1500)).is_err(), "vold was told more after the stop")?;
+    Ok(())
+}
+
+/// The switch after the check fails with `errno` (the VM answers ETIMEDOUT when the repair in it runs out of
+/// REPAIR_MAX, as guest/fsvm_guest.c does). The volume stays read-only, and vold hears `told`: E after errors whose
+/// repair ran out of time (vold repairs the volume without apps, with no time limit), F for any other failure.
+fn switch_failed(mnt: &std::path::Path, target: &CString, errors: bool, errno: i32, told: u8) -> Result<(), String> {
+    let dev = fuse_mount(target)?;
+    let (vm_end, our_end) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let mut vm = FakeVm::new();
+    let switched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    vm.check = Some(CheckPlan { polls: 0, lose_switch: false, switch_delay: Duration::ZERO, switched: switched.clone() });
+    vm.check_errors = errors;
+    vm.switch_errno = Some(errno);
+    std::thread::spawn(move || vm.serve(vm_end));
+    let client = Client::new(StreamTransport(our_end), Deadlines::default());
+    let filesystem = fs::FsvmFs::new(client, ROOT_GUEST, false, true, 0, false, true, Box::new(CleanRestart));
+    let (told_tx, told_rx) = mpsc::channel::<u8>();
+    let told_tx = std::sync::Mutex::new(told_tx);
+    filesystem.spawn_checker(Box::new(move |what: u8| {
+        let _ = told_tx.lock().unwrap().send(what);
+    }));
+    let closer = filesystem.closer();
+    let (end_tx, end_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = end_tx.send(format!("{:?}", fs::serve_fuse(dev, filesystem)));
+    });
+    let got = told_rx.recv_timeout(Duration::from_secs(10)).map_err(|_| "vold was told nothing within 10 s")?;
+    check(switched.load(std::sync::atomic::Ordering::SeqCst), "the switch was not tried in the VM")?;
+    check(got == told, &format!("vold was told {:?}, not {:?}", got as char, told as char))?;
+    let file = mnt.join("switch.txt");
+    let late = std::fs::write(&file, b"after the failed switch");
+    let refused = late.as_ref().err().and_then(|e| e.raw_os_error()) == Some(libc::EROFS);
+    check(refused, &format!("a write after it: {late:?}"))?;
+    // SAFETY: plain system call on a valid string.
+    check(unsafe { libc::umount2(target.as_ptr(), 0) } == 0, "unmount after the failed switch")?;
+    end_rx.recv_timeout(Duration::from_secs(10)).map_err(|_| "the FUSE loop did not end after the unmount")?;
+    let closed = closer.close(Duration::from_secs(1), Duration::from_secs(5));
+    check(closed == fs::Closed::Clean, &format!("orderly stop: {closed:?}"))?;
     check(told_rx.recv_timeout(Duration::from_millis(1500)).is_err(), "vold was told more after the stop")?;
     Ok(())
 }

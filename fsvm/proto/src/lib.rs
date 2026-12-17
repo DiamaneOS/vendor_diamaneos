@@ -184,9 +184,10 @@ pub mod errno {
         }
     }
 
-    /// The errno Android gets for an answer to `op`: the pass-through set, and EMFILE for OPEN.
+    /// The errno Android gets for an answer to `op`: the pass-through set, and EMFILE for OPEN. ETIMEDOUT stays for
+    /// CHECK, whose answer only fsvmd reads: the repair in the switch ran out of time.
     pub fn for_op(op: super::Op, e: i32) -> i32 {
-        if e == EMFILE && op == super::Op::Open {
+        if (e == EMFILE && op == super::Op::Open) || (e == ETIMEDOUT && op == super::Op::Check) {
             e
         } else {
             pass_through(e)

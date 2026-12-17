@@ -15,6 +15,10 @@ pub(crate) struct FakeVm {
     pub(crate) next: u64,
     /// A volume mounted read-only with a check pending (CHECK): the check runs one poll, then passes.
     pub(crate) check: Option<CheckPlan>,
+    /// The check finds errors to repair, not only the dirty mark.
+    pub(crate) check_errors: bool,
+    /// The switch answers this errno, as guest/fsvm_guest.c answers ETIMEDOUT when the repair runs out of time.
+    pub(crate) switch_errno: Option<i32>,
     /// How long each LOOKUP takes (a slow card).
     pub(crate) lookup_delay: Duration,
     /// Handles the VM keeps (guest/fsvm_guest.c MAX_HANDLES): OPEN answers EMFILE beyond.
@@ -65,7 +69,7 @@ impl FakeVm {
     pub(crate) fn new() -> Self {
         let mut nodes = HashMap::new();
         nodes.insert(ROOT_GUEST, FakeNode { kind: Kind::Dir, parent: ROOT_GUEST, name: Vec::new(), data: Vec::new() });
-        FakeVm { nodes, handles: HashMap::new(), next: 100, check: None, lookup_delay: Duration::ZERO, max_handles: 1024, handle_attr_dir: false, wrong_attr_op: None, lose_op: None, mtime_counter: None, live_handles: None, forget_counter: None, close_counter: None, switch_gate: None, close_never_reply: false, forget_errno: None, first_forget_delay: None, close_delay: Duration::ZERO }
+        FakeVm { nodes, handles: HashMap::new(), next: 100, check: None, check_errors: false, switch_errno: None, lookup_delay: Duration::ZERO, max_handles: 1024, handle_attr_dir: false, wrong_attr_op: None, lose_op: None, mtime_counter: None, live_handles: None, forget_counter: None, close_counter: None, switch_gate: None, close_never_reply: false, forget_errno: None, first_forget_delay: None, close_delay: Duration::ZERO }
     }
 
     /// A VM whose volume holds `files` (paths below the root, directories made on the way) with their data.
@@ -321,7 +325,11 @@ impl FakeVm {
                         return Ok(vec![0; 8]);
                     }
                     plan.polls += 1;
-                    let state: u32 = if plan.polls > 1 { 1 } else { 0 };
+                    let state: u32 = match (plan.polls > 1, self.check_errors) {
+                        (false, _) => 0,
+                        (true, false) => 1,
+                        (true, true) => 2,
+                    };
                     let mut p = state.to_le_bytes().to_vec();
                     p.extend_from_slice(&(plan.polls * 1000).to_le_bytes());
                     return Ok(p);
@@ -330,6 +338,10 @@ impl FakeVm {
                 std::thread::sleep(plan.switch_delay);
                 if plan.lose_switch {
                     return Err(GONE);
+                }
+                if let Some(e) = self.switch_errno {
+                    // Read-only again, the check over.
+                    return Err(e);
                 }
                 self.check = None;
                 Ok(Vec::new())

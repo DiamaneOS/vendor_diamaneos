@@ -534,8 +534,9 @@ impl FsvmFs {
     /// Runs the VM's check after the mount for a volume served read-only until it passes, outside vold's lock and
     /// without a time limit, then the switch to writable. Tells vold (`done`): b'W' once writable, b'F' when it stays
     /// read-only (vold reports it so and SystemUI says why), b'c' when a new VM after a broken session checks it
-    /// again (read-only meanwhile), b'E' when the errors it found need a repair longer than apps may wait (vold then
-    /// takes the volume from apps for it). The thread sleeps while no check is pending. Ends with the volume.
+    /// again (read-only meanwhile), b'E' when the errors it found need a repair longer than apps may wait or their
+    /// repair in the VM ran out of time (vold then takes the volume from apps for it). The thread sleeps while no check
+    /// is pending. Ends with the volume.
     pub fn spawn_checker(&self, done: Box<dyn Fn(u8) + Send>) {
         let checker = Checker {
             state: self.state.clone(),
@@ -1258,9 +1259,11 @@ impl Closer {
     }
 }
 
-/// The read-only check runs as long as it takes. Errors it found are repaired only when it took at most this long,
-/// so the repair (as long as the check, plus writes) stays short: apps wait for it and an eject waits for it.
-const REPAIR_AFTER_CHECK_MAX: Duration = Duration::from_secs(10);
+/// The read-only check runs as long as it takes. Errors it found are repaired in the VM only when it took at most this
+/// long, so the repair fits REPAIR_MAX: it reads all the check read and writes on top (on a volume with a long directory
+/// chain up to 1.6 times the check). Apps wait for it and an eject waits for it. A longer check, or a repair in the VM
+/// that runs out of time, goes to vold's repair without apps (b'E').
+const REPAIR_AFTER_CHECK_MAX: Duration = Duration::from_secs(5);
 /// What the repair may take in the VM, and the whole switch. A check that passed is a remount in the VM (no unmount,
 /// files stay open, well under a second). After a repair the volume is unmounted, repaired, checked once more without
 /// writes (up to 5 s more) and mounted again, with its free space counted. An eject during a switch waits for it
@@ -1352,6 +1355,15 @@ impl Checker {
                             (self.done)(b'W');
                         }
                         Err(CallError::Broken(why)) => s.recover(&why),
+                        Err(CallError::Errno(fsvm_proto::errno::ETIMEDOUT)) if state == CheckState::Errors => {
+                            // The repair ran out of REPAIR_MAX and was cut off, the volume still marked dirty and
+                            // read-only: vold repairs it without apps and with no time limit, as after a long check.
+                            // A repair that failed otherwise leaves it read-only (below).
+                            warn!("the repair after the check ran out of time: vold repairs without apps");
+                            s.check_pending = false;
+                            owed = false;
+                            (self.done)(b'E');
+                        }
                         Err(e) => {
                             warn!("the switch after the check failed ({}): the volume stays read-only", e.errno());
                             s.check_pending = false;

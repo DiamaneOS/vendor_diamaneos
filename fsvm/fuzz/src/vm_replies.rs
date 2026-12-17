@@ -703,11 +703,12 @@ pub fn quick_deadlines() -> Deadlines {
     Deadlines { hello: s, meta: s, mutate: s, io: s, mount: s, listing: Duration::from_secs(60), operation: Duration::from_secs(60) }
 }
 
-/// Errnos fsvmd hands to Android: the pass-through set, the client's own for names and sizes, and EMFILE for an open.
-pub fn assert_errno(e: &CallError, open: bool) {
+/// Errnos the client answers: the pass-through set, the client's own for names and sizes, EMFILE for an open and
+/// ETIMEDOUT for a check (only fsvmd reads that answer, Android never gets it).
+pub fn assert_errno(e: &CallError, open: bool, check: bool) {
     if let CallError::Errno(n) = e {
         let ok = [1, 2, 5, 9, 13, 16, 17, 18, 20, 21, 22, 27, 28, 30, 36, 39, 116];
-        assert!(ok.contains(n) || (open && *n == 24), "errno {n} reached Android");
+        assert!(ok.contains(n) || (open && *n == 24) || (check && *n == 110), "errno {n} reached Android");
     }
 }
 
@@ -823,7 +824,7 @@ pub fn client_session(data: &[u8]) -> (usize, bool) {
                 if let Some(n) = broken_after {
                     assert_eq!(count(), n, "requests sent on a broken session");
                 }
-                assert_errno(e, op == 14);
+                assert_errno(e, op == 14, op == 5 || op == 6);
             }
             Ok(()) => {
                 assert!(broken_after.is_none(), "an answer on a broken session");
