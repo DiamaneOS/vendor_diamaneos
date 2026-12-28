@@ -451,7 +451,11 @@ cc_binary {
     ],
     // As external/exfatprogs builds mkfs.exfat.
     defaults: ["exfatprogs-defaults"],
-    static_libs: ["libexfat"],
+    static_libs: [
+        "libexfat",
+        "libext2_blkid",
+        "libext2_uuid",
+    ],
     static_executable: true,
     stl: "none",
     installable: false,

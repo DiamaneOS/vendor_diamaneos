@@ -1278,7 +1278,9 @@ static int do_format(uint32_t kind, uint32_t budget_ms)
 	if (fs_kind || (kind != FSVM_FS_VFAT && kind != FSVM_FS_EXFAT) || !budget_ms)
 		return -EINVAL;
 	char *fat[] = { "/bin/newfs_msdos", "-O", "android", "-A", disk_dev, NULL };
-	char *exf[] = { "/bin/mkfs.exfat", "-n", "External", disk_dev, NULL };
+	/* -P none: this disk is a partition's range or a whole-disk volume. By itself mkfs.exfat takes it for a bare disk
+	 * and adds a partition table, from 2 TB on a GPT inside the partition, which no other device reads. */
+	char *exf[] = { "/bin/mkfs.exfat", "-P", "none", "-n", "External", disk_dev, NULL };
 	/* Android may have discarded the disk since this VM read its layout: nothing this VM cached of it stays. */
 	int c = open(disk_dev, O_RDONLY | O_CLOEXEC);
 	if (c < 0 || ioctl(c, BLKFLSBUF, 0))
