@@ -1,3 +1,6 @@
-fsvm_fsck_exfat is fsck.exfat built from external/exfatprogs of the Android tree, unchanged. exfatprogs is free
-software under the GNU General Public License version 2, in external/exfatprogs/COPYING, which applies to this
-binary. Its source is the Android tree's external/exfatprogs.
+fsvm_fsck_exfat and fsvm_mkfs_exfat are fsck.exfat and mkfs.exfat built from external/exfatprogs of the Android tree,
+unchanged. exfatprogs is free software under the GNU General Public License version 2, in external/exfatprogs/COPYING,
+which applies to both binaries. Their source is the Android tree's external/exfatprogs.
+
+fsvm_mkfs_exfat also contains libext2_blkid and libext2_uuid of the Android tree's external/e2fsprogs, unchanged. Their
+licences are in external/e2fsprogs/NOTICE and external/e2fsprogs/lib/uuid/COPYING.
